@@ -13,14 +13,15 @@ It opens in your browser and shows every project and task Relay knows. It needs 
 
 | Page | What it answers |
 | --- | --- |
-| **Tasks** | What needs you, what is stuck and why, what is running, what closed. Each row shows the steps the task went through, with the ones that failed marked. Search, and filter by project or state |
+| **Tasks** | What needs you, what is stuck and why, what is running (with a `Possibly hung` badge if a bound live log goes silent past `stale_output_minutes`), what closed. Search, and filter by project or state |
 | **Needs you** | Only the decisions, longest wait first |
-| **A task** | The question and every answer with what it does; what each role said beside what Relay saw for itself; findings, test runs with their commits, changed files, the brief, and the full record |
+| **A task** | The question and every answer with what it does; what each role said beside what Relay saw for itself; per-step provider/model/sandbox badges, live run output tail, inline diff line comments (`+` on any diff line) with trusted risk badges, findings, test runs with their commits, the brief, and the full record |
 | **Projects** | Every registered repository. Add one here |
+| **Worktrees** | Every git worktree across registered repos (branch, dirty count or `status unavailable` when git filters are configured, linked Relay task, safe per-worktree remove command for clean closed worktrees), plus opt-in local Claude Code sessions when `show_external_sessions: true` |
 | **Activity** | What happened across all of them, by day. Each line is marked *Said by a role*, *Seen by Relay* or *Decided* |
 | **System** | The checks of `relay doctor`, the installed version, what can be rolled back to, and the settings in use beside their defaults |
 
-Orange means one thing: it is waiting on you.
+Toggle **View: Inbox** / **View: Workbench** in the top bar at any time to switch between the classic single-column view and a 3-pane layout with a filterable task rail and sticky decision bar. Orange means one thing: it is waiting on you.
 
 ## The states of a task
 

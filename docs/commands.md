@@ -61,11 +61,21 @@ relay stop cap-title-length
 
 ### `relay dashboard`
 
-Every project and task in your browser, on this computer only. See [dashboard.md](dashboard.md).
+Every project and task in your browser, on this computer only (switchable between Inbox and 3-pane Workbench views, with inline diff comments, live output tail, and Worktrees view). See [dashboard.md](dashboard.md).
 
 ```bash
 relay dashboard
 relay dashboard --read-only --port 8080 --no-open
+```
+
+### `relay hub`
+
+Optional terminal coordinator banner and setup helper. Prints detected provider CLIs and task counts, launches Claude Code in Hub mode, or installs the optional `/relay-setup` interactive wizard into `~/.claude/commands/`.
+
+```bash
+relay hub --banner-only
+relay hub --install-setup
+relay hub --dash
 ```
 
 ## Running a task

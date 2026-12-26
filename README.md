@@ -6,24 +6,56 @@
   </picture>
 </p>
 
-[![tests](https://github.com/netdevjamie/relay/actions/workflows/test.yml/badge.svg)](https://github.com/netdevjamie/relay/actions/workflows/test.yml)
-[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![python: 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+<p align="center">
+  <a href="https://github.com/netdevjamie/relay/actions/workflows/test.yml"><img alt="tests" src="https://github.com/netdevjamie/relay/actions/workflows/test.yml/badge.svg"></a>
+  <a href="CHANGELOG.md"><img alt="version: 0.4.0" src="https://img.shields.io/badge/release-v0.4.0-f97316.svg"></a>
+  <a href="https://www.python.org/downloads/"><img alt="python: 3.11+" src="https://img.shields.io/badge/python-3.11%2B-blue.svg"></a>
+  <img alt="dependencies: PyYAML" src="https://img.shields.io/badge/deps-PyYAML%20only-22c55e.svg">
+  <a href="LICENSE"><img alt="license: MIT" src="https://img.shields.io/badge/license-MIT-64748b.svg"></a>
+</p>
 
-**Relay runs coding agents through a build, a review and your own tests, and stops when a decision is yours.**
+```text
+RELAY(1)                    Local Agent Orchestrator                   RELAY(1)
+```
 
-An agent that says "done, all tests pass" is making a claim. Relay checks it. It takes a task from role to role (Builder, Reviewer, and more when the work calls for them), runs your tests itself at the commit after each build, sends failures back, and keeps a record of who said what and what was true. You see every project on one page and answer the questions that need you.
+## NAME
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
-  <img alt="The Relay dashboard: five tasks waiting for a decision, each with its question and the steps it went through" src="docs/images/overview-light.png">
-</picture>
+**relay** - commit-pinned, multi-model gate runner for coding agents
 
-It runs on your computer, with [Claude Code](https://code.claude.com/docs/en/overview) by default and optional per-role adapters for Codex, Antigravity (`agy`), Grok, or any custom CLI. There is no service and no account of its own. Every workflow works purely from the CLI, or through the optional local web dashboard (switchable between the lightweight Inbox view and a 3-pane Workbench view).
+## SYNOPSIS
 
-## See it work first
+```bash
+relay init [REPO]                                  # detect tests, register repo, create ledger
+relay new <id> --repo <alias> --size fix|feature|project --risky yes|no --goal "..." --start --auto
+relay run <id>                                     # advance role-to-role until done or owner gate
+relay waiting | relay card <id> | relay decide <id> <choice> --step N --gate KIND
+relay dashboard [--read-only] [--port N]           # optional localhost Inbox / 3-pane Workbench
+relay hub [--banner-only | --install-setup]        # optional terminal banner & /relay-setup wizard
+relay demo [--dashboard]                           # offline scripted run, zero accounts, zero cleanup
+```
 
-You need macOS or Linux, git, and Python 3.11 or newer. Setup downloads one Python package (PyYAML) from PyPI.
+## DESCRIPTION
+
+An agent saying *"done, all tests pass"* is a claim, not evidence. **Relay verifies it.**
+
+Relay routes a task across isolated git worktrees and distinct roles (**Designer**, **Architect**, **Builder**, **Reviewer**, **Tester**, **Security**, **Ops**, **Arbiter**), runs your test command itself at the exact commit after every build, runs new or modified tests against the base branch (*seen to fail*), records every verdict and test run in a SHA-256 hash-chained SQLite ledger, and halts whenever a decision belongs to you.
+
+- **Local and terminal-first.** One Python package, one dependency (`PyYAML`), zero accounts, zero hosted services.
+- **Mix-and-match providers.** Run `claude` by default, or assign any role to sandboxed `codex` (`-s read-only`), Antigravity (`agy`), `grok`, or a `custom` CLI in `config.yaml`.
+- **Never pushes, merges, or deploys.** Finished work sits on a branch in its own worktree for you to inspect and land.
+
+```text
+█▀▀▄ █▀▀ █   █▀▀█ █  █
+█▄▄▀ █▀▀ █   █▄▄█ █▄▄█
+▀  ▀ ▀▀▀ ▀▀▀ ▀  ▀ ▄▄▄█
+HUB v0.4.0  (~/Projects/.relay)
+Fleet: ● claude  ● codex  ● agy  ● grok
+Tasks: 8 total, 2 waiting on you, 1 in flight
+```
+
+## QUICKSTART
+
+Requires macOS or Linux, `git`, and Python 3.11+. Run the offline demo first (no agent CLI, no account, no network):
 
 ```bash
 git clone https://github.com/netdevjamie/relay.git
@@ -32,182 +64,243 @@ cd relay
 relay demo
 ```
 
-`./setup.sh` puts Relay in `~/Projects/.relay` (its config is `~/Projects/.relay/config.yaml`), the role prompts in `~/.claude/agents`, and the `relay` command in `~/.local/bin`. `relay versions` shows what is installed.
+The scripted Builder commits a broken change and claims it is finished. Relay runs the real test suite at that commit, rejects the claim, and routes it back. Pass `relay demo --dashboard` to inspect four throwaway repos in the local web UI; `Ctrl+C` deletes the temp workspace cleanly.
 
-If `relay` is not found, run `export PATH="$HOME/.local/bin:$PATH"` and add it to your shell's profile.
-
-The demo needs no Claude Code, no account and no network, and takes under a minute. A script plays the roles in a throwaway project. The rest is real: Relay's engine, the git commits and the test runs. The scripted Builder commits a bug and says it is finished. Relay runs the tests, catches it, and sends it back.
-
-`relay demo --dashboard` fills four made-up projects and opens the dashboard on them. Nothing it does touches your own projects or Relay's records, and Ctrl+C removes it.
-
-## Your first task
-
-You need Claude Code installed and signed in.
+Run your first real task:
 
 ```bash
 cd ~/code/my-project
-relay init                          # finds your test command, registers the project
-git add .relay.yaml .relay && git commit -m "Set up Relay"
+relay init                          # finds test command, writes .relay/profile.yaml
+git add .relay.yaml .relay && git commit -m "Configure Relay"
 
 relay new cap-title-length --repo my-project --size fix --risky no \
   --goal "Titles longer than 80 characters are cut at a word." \
   --criterion "A title of 80 characters or less is unchanged." \
   --start --auto
 
-relay dashboard
+relay waiting                       # stay in the terminal
+relay dashboard                     # or open the optional localhost viewer
 ```
 
-`relay new` writes the brief, makes a branch in a checkout of its own beside your work, and starts the first role. `relay run cap-title-length` then goes on, role after role, until the task is finished or needs you. Every UI surface is optional:
-- **CLI only:** run `relay waiting`, `relay card <task>`, and `relay decide` in any terminal without ever opening a browser.
-- **Web dashboard (`relay dashboard`):** opens on `127.0.0.1` with a 1-click toggle between the lightweight **Inbox** view and a 3-pane **Workbench** cockpit (filterable task rail, inline diff line comments, trusted risk badges, live output tail + hung-process badge, sticky decision bar, and a **Worktrees** overview).
-- **Optional Hub launcher (`relay hub`):** prints the Relay banner, detected provider fleet, and task counts (`relay hub --banner-only`), or installs the optional `/relay-setup` interactive setup wizard for Claude Code (`relay hub --install-setup`).
+> **Note on `--auto`:** automatic dispatch launches agents non-interactively as your user (see [Security & Verification](#guarantees)). Omit `--auto` to print each role prompt and run it manually in any session you control.
 
-When it is done the work is on a branch in your repository. Relay does not push it, merge it or deploy it.
+## INTERFACES
 
-**Before `--auto`, know this:** it starts Claude Code with permission prompts turned off, as you, on your computer. [Running roles automatically](#running-roles-automatically) says what that means and how to narrow it. Without `--auto`, Relay prints each prompt and you run it in a session of your own.
+Relay is CLI-first. Every UI layer is strictly optional and shells out to the same `relay` commands so ledger records are identical.
 
-## How a task runs
+| Mode | Entrypoint | Best for |
+| --- | --- | --- |
+| **Pure CLI** | `relay waiting`, `relay card`, `relay decide` | Fast terminal workflows, SSH, scripts, phone gates via Remote Control |
+| **Terminal Hub** | `relay hub [--banner-only \| --install-setup]` | Multi-repo coordinator banner, fleet check, optional `/relay-setup` wizard |
+| **Inbox Dashboard** | `relay dashboard` (`View: Inbox`) | Clean localhost queue of what needs a decision across all repos |
+| **3-Pane Workbench** | `relay dashboard` (`View: Workbench`) | Reviewing multi-file diffs with `+` inline line comments, risk badges, live log tail, hung-process alerts, and `#/worktrees` |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workbench-dark.png">
+  <img alt="Relay 3-pane Workbench: task rail, diff with risk tags and line-comment controls, and sticky decision panel" src="docs/images/workbench-light.png">
+</picture>
+
+<details>
+<summary>More screenshots: classic Inbox view and Worktrees overview</summary>
+
+<br>
+
+**Classic Inbox (`View: Inbox`)**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img alt="Relay Inbox view: tasks grouped by state across projects" src="docs/images/overview-light.png">
+</picture>
+
+**Worktrees & fleet view (`#/worktrees`)**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/worktrees-dark.png">
+  <img alt="Relay Worktrees view: every git worktree across registered repos, dirty status, linked task, and safe cleanup command" src="docs/images/worktrees-light.png">
+</picture>
+
+</details>
+
+## MULTI-MODEL FLEET
+
+Configure providers once in `~/Projects/.relay/config.yaml` (never controllable by a task's branch). Full reference in [`orchestrator/config.example.yaml`](orchestrator/config.example.yaml).
+
+```yaml
+provider: claude          # default for all roles
+
+roles:
+  builder:
+    provider: claude
+    model: sonnet
+  reviewer:
+    provider: codex       # defaults to -s read-only -o <artifact>
+    sandbox: read-only
+  security:
+    provider: grok        # runs in parallel beside Reviewer on risky tasks
+  arbiter:
+    provider: codex
+    sandbox: read-only
+```
+
+| Provider | Adapter behavior | Sandboxing & isolation |
+| --- | --- | --- |
+| `claude` | `claude --agent <Role> --print` | Configurable `permission_mode`, `model`, `effort`, `autocompact_pct` |
+| `codex` | `codex exec --ephemeral -o <artifact>` | Enforced `-s read-only` on review/security/arbiter/plan roles; `--ignore-user-config --ignore-rules`; refuses branch-local `.codex/` overrides; Builder requires explicit `danger-full-access` |
+| `agy` | Antigravity CLI adapter | Enforced `--sandbox` where supported; recorded in SQLite v2 step events |
+| `grok` | Grok CLI adapter | Prompt + artifact capture; provenance tagged with `RELAY_SESSION` |
+| `custom` | User-defined argv list | Executable resolved strictly against absolute `PATH` directories (no relative `./` binaries) |
+
+```mermaid
+flowchart LR
+    you([Owner]) --> cli[relay CLI / hub]
+    you -. optional localhost UI .-> ui["Dashboard (Inbox or Workbench)"]
+    ui -->|read-only API + live tail| api[Read API & Worktrees]
+    ui -->|dispatches| cli
+    cli --> route[Deterministic Routing Table]
+    cli --> ledger[(SHA-256 SQLite Ledger)]
+    cli --> verify[Commit-Pinned Tests + Seen-to-Fail]
+    cli --> adapters["Role Adapters: claude | codex | agy | grok | custom"]
+    adapters --> report[/Markdown Verdict Report/]
+    report --> cli
+    api --> ledger
+```
+
+## PIPELINE
+
+Each role writes a numbered Markdown report starting with a structured verdict header. Relay routes strictly from [`orchestrator/routing.py`](orchestrator/routing.py), never by guessing from prose.
 
 ```mermaid
 flowchart TD
     brief([Your brief]) -->|size: fix| B[Builder]
     brief -->|size: feature or project| D[Designer]
-    D --> G1{{You approve the brief}}
-    G1 -->|project, or the structure changes| A[Architect]
+    D --> G1{{Owner approves brief}}
+    G1 -->|project, or structure changes| A[Architect]
     G1 -->|feature| B
-    A --> G2{{You approve the plan}}
+    A --> G2{{Owner approves plan}}
     G2 --> B
-    B --> T[[Relay runs the tests]]
+    B --> T[[Relay runs tests + checks]]
     T -->|fail| B
     T -->|pass| R[Reviewer]
     R -->|changes requested| B
     R -->|approved, risky| Te[Tester]
     R -->|approved, not risky| X{Deploys?}
     Te -->|fail| B
-    Te -->|pass| T2[[Relay runs the tests]]
+    Te -->|pass| T2[[Relay runs tests]]
     T2 -->|fail| B
     T2 -->|pass| S[Security]
     S -->|critical findings| B
     S -->|secure| X
     X -->|yes| O[Ops]
-    X -->|no| done([Done])
-    O --> G3{{You run the deploy}}
+    X -->|no| done([Done on branch])
+    O --> G3{{Owner runs deploy}}
     G3 --> done
 
-    R -. a high after 1 fix round .-> Ar{Arbiter}
-    Te -. a fail after 1 fix round .-> Ar
+    R -. high after 1 fix round .-> Ar{Arbiter}
+    Te -. fail after 1 fix round .-> Ar
     S -. findings, or critical after 1 fix round .-> Ar
-    Ar -->|move on| next2([the next step])
+    Ar -->|move on| next2([next step])
     Ar -->|targeted round| B
     Ar -->|re-plan| A
     Ar -->|re-plan| D
-    Ar -->|escalate| G4{{You decide}}
+    Ar -->|escalate| G4{{Owner decides}}
 ```
 
-Hexagons are your gates. The diagram leaves out the rarer stops: a role that asks for you, a verdict Relay can't read, the limit on rounds nobody chose, a role that runs past its time limit, and the backstops on the Arbiter below.
+Hexagons are owner gates. On `risky: yes` tasks under `--auto`, **Security** runs in parallel beside **Reviewer** on the same commit (even on a different model provider).
 
-- **The brief sizes the chain.** A short header in the brief gives `size`, `risky` and `deploy`. A `fix` goes straight to the Builder and ends at the Reviewer. A `feature` starts with the Designer and calls the Architect only when the structure changes. A `project` always gets both. `risky: yes` (auth, input handling, money, production data) adds the Tester and Security. `deploy: yes` adds Ops. A brief Relay can't read gets the full chain.
-- **The sizing can grow.** After each Builder round Relay lists which risk categories the changed paths look like they touch: a hint from file names, never a rule. The Reviewer judges the diff against the sizing and may raise it, which takes effect at once; on a `risky: no` task whose hint matched, it must answer raise or keep, with a reason. The Arbiter may raise it too. Only you lower a sizing, with `relay resize`.
-- **Relay runs the tests.** After each Builder step and each Tester pass, Relay runs the project's test command in the task's checkout, at its commit, and records the result. It refuses a checkout with uncommitted changes. A failing run goes back to the Builder whatever the role said. A passing run stops for you when the branch changed the test command or a file the tests run on (the harness), or when fewer tests ran than before. (Relay counts tests from the JUnit file `test_report` names. `relay init` sets one up for pytest. Without one it can say that the tests passed and not how many ran.) When the branch added or changed tests, Relay also runs them over the base's code and records which of them failed there ("seen to fail"), so a test that could never fail shows up on the gate.
-- **The Arbiter decides Security's findings and the long loops.** Security findings, and a high-rated finding that is still there after one automatic fix round on the same plan, go to the Arbiter: a read-only role that reads the whole loop with fresh eyes and rules move on, a targeted round, a re-plan, or escalate to you. A pass with warnings from the Reviewer or the Tester goes on, with the warnings in the next role's reading. `arbiter_on_warnings` and `review_loops_before_arbiter` in Relay's config change both. Relay acts only on the ruling in its report's header, and code fences it: a move on stops for you while Security has reported a high since the latest build or Relay's latest test run did not pass, and before it would close the task or reach Ops; a second re-plan stops for you; a ruling Relay can't act on exactly stops and moves nothing.
-- **Every step is a file.** Each role writes a numbered Markdown report that starts with its verdict. Relay routes on that verdict from a fixed table ([`orchestrator/routing.py`](orchestrator/routing.py)), not on a reading of the prose.
-- **You decide at the gates.** Relay stops for you after the Designer's brief, after the Architect's plan, when the Arbiter escalates, and before anything deploys. You approve, send it back with a note, move it to another phase, or abort. Notes go to every later role.
-- **Nothing ships on its own.** Ops prepares the deploy, the smoke test and the rollback. You run the deploy.
+- **Dynamic risk sizing.** After each Builder round, Relay flags risk categories matched against trusted `risk_paths` from the base branch. Reviewer or Arbiter can raise sizing mid-run; only the owner can lower it (`relay resize`).
+- **Commit-pinned verification.** Relay refuses dirty worktrees, runs your test command at `HEAD`, checks test counts via JUnit XML when configured, halts if a branch altered the test command or test harness, and runs new/changed tests against `base` (*seen to fail*) in a throwaway clone.
+- **Bounded loops.** The read-only **Arbiter** breaks repeated fix loops or warning verdicts and is hard-fenced by code: it can never approve past an open Security high, a failed test run, or into Ops/completion without your gate.
 
-## The roles
+## ROLES
 
-Each role is a short prompt in [`agents/`](agents/) with a fixed list of verdicts.
+Prompts live in [`agents/`](agents/). Each role has a fixed verdict enum.
 
-| Role | Job | Verdicts |
+| Role | Responsibility | Verdicts |
 | --- | --- | --- |
-| [Designer](agents/designer.md) | Turns your request into a brief: what to build and why | `ready-for-builder`, `ready-for-architect`, `needs-human-input`, `recommend-no-build` |
-| [Architect](agents/architect.md) | Writes a file-level plan. Writes no code | `ready-for-builder`, `needs-designer`, `needs-human-input` |
-| [Builder](agents/builder.md) | Writes the code and tests that fail without the change | `ready-for-review`, `needs-architect`, `blocked` |
-| [Reviewer](agents/reviewer.md) | Reviews the change against the brief and the plan; judges the sizing | `approved`, `approved_with_warnings`, `changes_requested`, `blocked` |
-| [Tester](agents/tester.md) | Tries to break the change and records the exact commands | `pass`, `pass_with_concerns`, `fail` |
-| [Security](agents/security.md) | Attacks the change in a local or test environment | `secure`, `findings`, `critical-findings` |
-| [Ops](agents/ops.md) | Checks the change is safe to ship and writes the deploy, smoke test and rollback | `deploy-ready`, `not-ready`, `needs-manual-steps` |
-| [Arbiter](agents/arbiter.md) | Reads a warning verdict or a long loop and rules what happens next. Read-only | `move-on`, `targeted-round`, `re-plan`, `escalate` |
+| [Designer](agents/designer.md) | Scopes request into a brief: what to build and why | `ready-for-builder`, `ready-for-architect`, `needs-human-input`, `recommend-no-build` |
+| [Architect](agents/architect.md) | File-level implementation plan (no code edits) | `ready-for-builder`, `needs-designer`, `needs-human-input` |
+| [Builder](agents/builder.md) | Writes code and tests that fail against base | `ready-for-review`, `needs-architect`, `blocked` |
+| [Reviewer](agents/reviewer.md) | Audits diff against brief, plan, and risk sizing | `approved`, `approved_with_warnings`, `changes_requested`, `blocked` |
+| [Tester](agents/tester.md) | Adversarial testing with reproducible commands | `pass`, `pass_with_concerns`, `fail` |
+| [Security](agents/security.md) | Attacks the change locally in test scope | `secure`, `findings`, `critical-findings` |
+| [Ops](agents/ops.md) | Deploy, smoke test, and rollback runbook | `deploy-ready`, `not-ready`, `needs-manual-steps` |
+| [Arbiter](agents/arbiter.md) | Read-only tie-breaker on warning verdicts and loops | `move-on`, `targeted-round`, `re-plan`, `escalate` |
 
-A legacy `pentest` phase still loads from old tasks; nothing routes into it.
+## GUARANTEES
 
-## Running roles automatically
+What Relay enforces in code (details in [`docs/security.md`](docs/security.md)):
 
-With `--auto` or `relay run`, and from the dashboard, Relay starts each role using the provider set in Relay's own config, `~/Projects/.relay/config.yaml`, which every installed version shares (every setting is shown in [`orchestrator/config.example.yaml`](orchestrator/config.example.yaml)). A repo's profile cannot set any of it, so a task's branch cannot change how its own roles run.
+- **Tamper-evident ledger & receipts.** Every state transition is hash-chained in `relay.db` (`relay verify-chain`). Export auditable PR receipts with optional OpenSSH signing (`relay receipt <task> --sign`).
+- **Commit-bound approvals.** `relay decide --seen` rejects stale decisions if the step, report, or branch `HEAD` moved since you read it; `relay finalize` refuses commits landed after sign-off.
+- **Trusted base config.** `checks`, `risk_paths`, `practices`, and test harness definitions are always read from the pinned `base` commit, never from the untrusted feature branch.
+- **Filesystem & git hardening.** Report, live-log, setup-command, and external-session reads walk directory descriptors with `O_NOFOLLOW` + `O_NONBLOCK` + `S_ISREG` checks. Worktree status skips `git status` (fail-closed) when clean/smudge/process filters are configured and passes `--ignore-submodules=all` and `core.fsmonitor=false`.
+- **Provider provenance.** Every step logs its `provider`, `model`, and enforced `sandbox` in the ledger; non-Claude providers always receive `RELAY_SESSION` so agent-run commands are never misrecorded as human approvals.
+- **Versioned installs & 1-step rollback.** `./setup.sh` installs each release into its own directory and switches a symlink atomically; active runs finish on the version they started with, and `relay rollback` reverts immediately.
 
-- **Multi-model providers.** Default is `claude` (`claude --agent <Role> --print <prompt>`). Any role can be assigned to `codex` (defaults to `-s read-only -o <artifact>` on review, security, arbiter and planning roles, and `workspace-write` on Builder/Tester), `agy`, `grok`, or a `custom` argv command list. Each step's provider, model and sandbox mode are recorded in the SQLite ledger.
-- **Permission mode.** Every Claude role's call says `--permission-mode bypassPermissions`, because a permission prompt under `--print` cannot be answered from anywhere. The roles that only write reports (Designer, Architect, Reviewer, Security, Ops, Arbiter) keep Bash, to run tests and git; the hook in their role files fences only Write, so under bypass only the role files' words keep them read-only through the shell. Change one role's mode under `roles:`, for example `roles: {ops: {permission_mode: dontAsk}}`; a mode Claude Code does not accept is warned about and the default is used.
-- **Security beside the Reviewer.** On a risky task, `--auto` starts Security with the Reviewer on the Builder's commit (even across different providers, such as Codex Reviewer beside Grok Security). A Reviewer pass makes Security's report the next step; a Security pass is not repeated after the Tester unless the branch has moved. `parallel_gates: false` turns it off.
-- **Time limit.** A role still running after `agent_timeout_seconds` (7200, two hours; per role, `roles.<role>.timeout_seconds`) is stopped with every process in its group, and Relay prints how long it ran and which setting to raise. The task stops for you with the choices start it again, move it to a phase, or abort. Nothing the stopped role left is routed on.
-- **Model and effort.** `model:` and `effort:` apply to every role; `roles.<role>.model` and `roles.<role>.effort` override them for one role. Unset means the provider's own default.
+## REMOTE GATES
 
-Without `--auto`, Relay prints the prompt and you run the role in a session of your own, with that session's permissions, model and effort, and no time limit.
-
-## From your phone
-
-Every gate fits on a phone screen. When Relay stops for you, `relay card <task>` prints the gate: the report's summary line, its findings by rating, what you are asked, and each choice by name with what it does.
-
-| Command | What it does |
-| --- | --- |
-| `relay waiting` | Lists every task waiting on you, with why it stopped |
-| `relay card <task>` | Prints that task's gate: the report's summary, its findings, and each choice in words |
-| `relay show <task> <report>` | Prints one report, or the brief, in full |
-| `relay decide <task> <choice> --step N --gate KIND` | Makes the choice, but only if the task still waits at that step and gate |
-
-To use these away from your desk, turn on [Remote Control](https://code.claude.com/docs/en/remote-control) for the Claude Code session that drives Relay, and turn on push notifications in `/config`. The phone talks to that session, and your computer opens no port; nothing reaches the phone while the computer sleeps. `relay decide` runs the same commands you'd type at the keyboard, so the ledger records the same events either way, and two decides on one gate at the same moment cannot both apply.
-
-## Prototypes
-
-When the question is "is this worth building at all?", sketch it first instead of running the chain:
+Every gate fits cleanly on a phone screen:
 
 ```bash
-relay proto start checkin --repo my-app --idea "What it is, who it's for, what wow looks like." --hours 4
-# build on the proto/checkin branch, save screenshots in the evidence folder
+relay waiting                                      # tasks blocked on you
+relay card <task>                                  # summary, rated findings, named choices
+relay show <task> <report>                         # full report or brief
+relay decide <task> <choice> --step N --gate KIND  # atomic, race-safe decision
+```
+
+Drive these away from your desk over [Claude Code Remote Control](https://code.claude.com/docs/en/remote-control) without opening a single port on your machine.
+
+## PROTOTYPES
+
+Time-box throwaway spikes before committing to a full chain:
+
+```bash
+relay proto start checkin --repo my-app --idea "Quick spike idea" --hours 4
 relay proto done checkin
 relay promote checkin --size feature --risky no
 ```
 
-Relay records a time box of at most 8 hours, prints the `proto/` branch to build on, and tells the session to use demo data only and never touch production; nothing enforces those last two. Its code is never merged: `relay start` refuses a `proto/` branch. `relay promote` writes the brief for the real task and attaches the prototype's screenshots as its spec.
+`relay start` refuses `proto/` branches so prototype code never leaks into production; `relay promote` carries screenshots and notes into a clean task brief.
 
-## What a run costs
+## FILES
 
-No figure has been measured yet, so this section gives none. What drives the cost of a task, in tokens and time:
+```text
+~/Projects/.relay/
+  config.yaml                 Shared providers, role models, timeouts, watchdog threshold
+  registry.yaml               Registered repository aliases and paths
+  relay.db                    SHA-256 hash-chained SQLite ledger (schema v2)
+  tasks/<task-id>/            Brief, numbered role reports, test logs
+  worktrees/                  Isolated per-task git worktrees
+  logs/                       Detached run logs bound to active process records
+<repo>/.relay/
+  profile.yaml                Repo test command, checks, risk_paths, test_harness
+  practices/*.md              Scoped engineering practices injected into role prompts
+```
 
-- **How many roles run.** The sizing decides it: a `fix` runs the Builder and the Reviewer; a `feature` adds the Designer, and the Architect when the structure changes; `risky: yes` adds the Tester and Security; `deploy: yes` adds Ops. A raise mid-run adds roles.
-- **How many rounds.** Each send-back or high-rated finding is another Builder step and another review. Each warning verdict and each long loop is an Arbiter step.
-- **What each role reads.** Every role reads the brief and the latest report of each role that has run; the Arbiter reads the whole loop. Long reports make every later step cost more.
-- **Model and effort.** Under `--auto`, `model` and `effort` in Relay's config (per role under `roles:`) choose them; by hand, the session you paste into does.
+## NON-GOALS
 
-Relay's own test runs cost no tokens: they run your test command on your machine.
+- **Not autopilot.** Stops for you at design, plan, escalation, and deploy gates by design.
+- **Not a code editor.** Use your editor and terminal; Relay owns verification, routing, and review state.
+- **Not a sandbox for untrusted code.** Roles run with the permissions you grant their CLI. Read [`docs/security.md`](docs/security.md) before turning on `--auto`.
+- **Not worth it for a 1-line typo.** Multi-role verification costs time and tokens; use it on changes that deserve a real review.
+- **Single-user local tool.** macOS and Linux (Python 3.11, 3.12, 3.13 tested in CI). Windows is unsupported.
 
-## What Relay is not
+## SEE ALSO
 
-- **Not autopilot.** It stops for you on purpose, and nothing deploys unless you run it.
-- **Not a sandbox, and not access control.** Roles run with the permissions they are given, and Relay cannot prove who made a decision. [`docs/security.md`](docs/security.md) says exactly what it does and does not protect.
-- **Not a general agent framework.** The roles and the routing are fixed. You can edit the prompts, but the shape of the chain is the point.
-- **Not for a one-line change you could make yourself.** Extra roles cost time and tokens. Use it on work you would want a second look at.
-- **Not finished.** It is for one person on one computer. What is missing or known to be wrong is in [`docs/known-limits.md`](docs/known-limits.md).
-
-## Documentation
-
-| | |
+| Document | Contents |
 | --- | --- |
-| [Dashboard](docs/dashboard.md) | What each page and state means |
-| [Commands](docs/commands.md) | Every `relay` command, with an example |
-| [Project profile](docs/profile.md) | Your test command, your own checks, and practices given to the roles |
-| [Troubleshooting](docs/troubleshooting.md) | What a message means and what to do; how to take Relay out |
-| [Install, upgrade, roll back](DEPLOYMENT.md) | Run `./setup.sh` again to upgrade; `relay rollback` goes back |
-| [Security](docs/security.md) | What runs with what rights, and what an approval proves |
-| [Architecture](docs/architecture.md) | How the pieces fit |
-| [Integrations](docs/integrations.md) | Other agents, git hosts, CI, and building on Relay |
-| [JSON API](docs/json-api.md) | Reading Relay's state from a program |
-| [Known limits](docs/known-limits.md) | What is missing or wrong today |
-| [Changelog](CHANGELOG.md), [Contributing](CONTRIBUTING.md) | |
+| [`docs/commands.md`](docs/commands.md) | Full command reference with examples |
+| [`docs/dashboard.md`](docs/dashboard.md) | Inbox, 3-pane Workbench, Worktrees, and `--read-only` options |
+| [`docs/profile.md`](docs/profile.md) | Test commands, checks, `risk_paths`, and `.relay/practices/` |
+| [`docs/security.md`](docs/security.md) | Threat model, permissions, and approval provenance |
+| [`docs/architecture.md`](docs/architecture.md) | Module boundaries, ledger design, and step lifecycle |
+| [`docs/json-api.md`](docs/json-api.md) | Read API contract (`schema_version` 5) |
+| [`docs/integrations.md`](docs/integrations.md) | Custom agents, git hosts, and CI |
+| [`docs/troubleshooting.md`](docs/troubleshooting.md) | Error recovery and clean uninstall |
+| [`docs/known-limits.md`](docs/known-limits.md) | Honest list of current limits |
+| [`DEPLOYMENT.md`](DEPLOYMENT.md) | Versioned installs, upgrades, and `relay rollback` |
+| [`CHANGELOG.md`](CHANGELOG.md), [`CONTRIBUTING.md`](CONTRIBUTING.md) | Release history and contributor guide |
 
-## What it runs on
-
-The tests run in CI on Linux and macOS with Python 3.11, 3.12 and 3.13. Windows is not supported; WSL has not been tried.
-
-## License
+## LICENSE
 
 MIT. See [LICENSE](LICENSE).

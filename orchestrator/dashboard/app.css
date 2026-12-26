@@ -126,6 +126,8 @@ summary { cursor: pointer; color: var(--soft); width: fit-content; padding: 3px 
 .criteria li { display: flex; gap: 8px; padding: 5px 0; } .criteria li::before { content: "\2013"; color: var(--soft); }
 .facts > div, .roles > div { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: 10px; padding: 4px 0; } dt { color: var(--soft); } .roles dt { color: var(--ink); font-weight: 600; }
 .page > section > .facts { max-width: 760px; } .stack { display: block; } td > code { white-space: nowrap; }
+td[data-name="Folder"] > code, table.projects td:first-child > code { white-space: normal; overflow-wrap: anywhere; max-width: 24rem; display: inline-block; }
+@media (min-width: 68em) { td[data-name="Folder"] > code { min-width: 16rem; } }
 .plainlist li { padding: 5px 0; }
 .report > * { max-width: 72ch; } .report > .scroll { max-width: none; } th, td { overflow-wrap: break-word; } .report > * + * { margin-top: 12px; } .report blockquote { padding-left: 14px; border-left: 1px solid var(--firm); color: var(--soft); }
 .listed { list-style: none; } .listed li { display: flex; gap: 8px; padding: 2px 0; } .listed li:not(:has(.marker))::before { content: "\2013"; color: var(--soft); } .depth1 { margin-left: 20px; } .depth2 { margin-left: 40px; } .depth3 { margin-left: 60px; }
