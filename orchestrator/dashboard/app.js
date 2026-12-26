@@ -6,6 +6,7 @@ import * as pages from "./pages.js";
 
 const KEY = "relay-key";
 const THEME = "relay-theme";
+const LAYOUT = "relay-layout";
 const EVERY = 3000;
 const EVERY_HIDDEN = 30000;
 
@@ -79,6 +80,23 @@ function nextTheme(event) {
   event.currentTarget.textContent = THEMES[next];
 }
 
+// --- layout (optional 3-pane workbench vs classic inbox) ---------------------
+
+const LAYOUTS = { inbox: "View: Inbox", workbench: "View: Workbench" };
+export const layoutNow = () => (store.get(LAYOUT) === "workbench" ? "workbench" : "inbox");
+
+function useLayout(name) {
+  document.documentElement.dataset.layout = name === "workbench" ? "workbench" : "inbox";
+}
+
+function toggleLayout(event) {
+  const next = layoutNow() === "workbench" ? "inbox" : "workbench";
+  store.set(LAYOUT, next);
+  useLayout(next);
+  event.currentTarget.textContent = LAYOUTS[next];
+  look(true);
+}
+
 // --- the frame ----------------------------------------------------------------
 
 const NAV = [["#/", "Tasks"], ["#/needs-you", "Needs you"], ["#/projects", "Projects"], ["#/activity", "Activity"], ["#/system", "System"]];
@@ -92,6 +110,7 @@ function drawTop() {
       h("a", { href, "aria-current": (href === "#/" ? here === "#/" || here.startsWith("#/task/") : here.startsWith(href)) ? "page" : null },
         name, name === "Needs you" && waiting > 0 && h("span", { class: "count" }, waiting)))),
     h("div", { class: "tools" },
+      h("button", { type: "button", class: "plain", id: "layout-toggle", onclick: toggleLayout }, LAYOUTS[layoutNow()]),
       h("button", { type: "button", class: "plain", onclick: nextTheme }, THEMES[themeNow()]),
       overview && !overview.read_only && h("a", { class: "button", href: "#/new" }, "New task")));
   const task = here.startsWith("#/task/") && overview?.tasks.find((one) => here === `#/task/${encodeURIComponent(one.id)}`);
@@ -202,6 +221,7 @@ addEventListener("keydown", (event) => {
 
 takeKey();
 useTheme(store.get(THEME));
+useLayout(layoutNow());
 addEventListener("hashchange", () => { takeKey(); look(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) look(); });
 look();

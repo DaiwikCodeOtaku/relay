@@ -2,7 +2,7 @@
 // what to show. None of them keeps a copy of a task's state.
 
 import { h, icon, track, when, since, lasted, dayName, role, work, count, short, blocks, ticks, command, STATE } from "./parts.js";
-import { ask, send, look, getOverview, store } from "./app.js";
+import { ask, send, look, getOverview, store, layoutNow } from "./app.js";
 
 const readOnly = () => getOverview()?.read_only;
 
@@ -224,8 +224,9 @@ function decision(task) {
     button.disabled = Boolean(answer.unknown);
     if (answer.unknown) button.dataset.lost = "1";
   } }, h("div", { class: "narrow" }, h("h3", null, "Known so far"), known(task)), h("fieldset", null, h("legend", null, "Your answer"), main.map(option), h("details", { class: "others" }, h("summary", null, "Other answers"), others.map(option))),
-  phases, h("label", { class: "field", for: "note" }, h("span", null, "Note ", noteFor), note), goOnLine, button,
-  h("p", { class: "fine" }, `It is recorded for step ${gate.step}${task.head ? ` at commit ${short(task.head)}` : ""}. If either changes first, Relay refuses it. The record says it came from the dashboard; Relay cannot check who clicked.`), said);
+  phases, h("label", { class: "field", for: "note" }, h("span", null, "Note ", noteFor), note), goOnLine,
+  h("div", { class: "decision-bar" }, button, said),
+  h("p", { class: "fine" }, `It is recorded for step ${gate.step}${task.head ? ` at commit ${short(task.head)}` : ""}. If either changes first, Relay refuses it. The record says it came from the dashboard; Relay cannot check who clicked.`));
   phases.hidden = true;
   goOnLine.hidden = true;
   return h("section", { class: "decision", "aria-label": "Your decision" }, head, form);
@@ -276,8 +277,9 @@ function sure(task) {
   });
 }
 
-function addNote(task) {
-  const text = h("textarea", { rows: 4, id: "note-text", required: true, maxlength: 20000 });
+function addNote(task, initialText = "") {
+  const text = h("textarea", { rows: 4, id: "note-text", required: true, maxlength: 20000 }, initialText);
+  if (initialText) text.value = initialText;
   const box = h("dialog", { onclose: () => box.remove() }, h("form", { method: "dialog", onsubmit: async (event) => {
     event.preventDefault();
     const answer = await send(`/api/tasks/${encodeURIComponent(task.id)}/note`, { note: text.value });
@@ -317,30 +319,161 @@ function testLine(run) {
 
 function stepOf(task, step) {
   const contradicted = step.phase === "builder" && step.verdict === "ready-for-review" && step.run?.outcome === "failed";
+  const runnerBits = [step.provider && step.provider !== "claude" ? step.provider : null, step.model, step.sandbox].filter(Boolean);
   return h("li", { class: step.open ? "open" : "" }, h("div", { class: "num" }, step.step),
-    h("div", null, h("h3", null, role(step.phase), h("span", null, step.open ? STATE[task.state === "needs_you" ? "report_in" : task.state] : `says ${step.words.toLowerCase()}`), h("span", { class: "time" }, when(step.at), step.seconds >= 1 && ` after ${lasted(step.seconds)}`)),
+    h("div", null, h("h3", null, role(step.phase),
+      runnerBits.length > 0 && h("span", { class: "provider-pill" }, runnerBits.join(" / ")),
+      h("span", null, step.open ? STATE[task.state === "needs_you" ? "report_in" : task.state] : `says ${step.words.toLowerCase()}`), h("span", { class: "time" }, when(step.at), step.seconds >= 1 && ` after ${lasted(step.seconds)}`)),
       step.summary && h("p", null, ticks(step.summary)), testLine(step.run),
       contradicted && h("p", { class: "quiet" }, "The Builder said it was ready. Relay's run says otherwise, so it went back."),
       step.findings.length > 0 && findingsList(step.findings), reportOf(task, step.report)));
 }
 
+function appendReviewComment(task, filePath, lineNo, text) {
+  const entry = `- \`${filePath}:${lineNo}\`: ${text.trim()}`;
+  const noteField = document.getElementById("note");
+  if (noteField) {
+    noteField.value = noteField.value.trim() ? `${noteField.value.trimEnd()}\n${entry}` : entry;
+    const form = noteField.closest("form");
+    if (form) {
+      form.dataset.touched = "1";
+      const picked = form.querySelector("input[name=choice]:checked");
+      if (!picked) {
+        const sendBack = form.querySelector("input[name=choice][value=send-back]");
+        if (sendBack) { sendBack.click(); }
+      }
+    }
+    noteField.focus();
+    noteField.scrollIntoView({ block: "center" });
+    return "Added to the decision note.";
+  }
+  addNote(task, entry);
+  return "Opened note dialog.";
+}
+
+function renderPatch(task, filePath, patchText) {
+  const lines = patchText.split("\n");
+  const start = lines.findIndex((line) => line.startsWith("@@"));
+  const canComment = !readOnly() && !["done", "abandoned"].includes(task.state);
+  const composerSlot = h("div", { class: "inline-comment-slot" });
+  const openComposer = (lineNo) => {
+    const input = h("input", {
+      type: "text",
+      placeholder: `Note on ${filePath}:${lineNo}`,
+      "aria-label": `Review comment for ${filePath} line ${lineNo}`,
+    });
+    const status = h("span", { class: "quiet", role: "status" });
+    const box = h("form", {
+      class: "inline-comment",
+      onsubmit: (event) => {
+        event.preventDefault();
+        if (!input.value.trim()) { input.focus(); return; }
+        const msg = appendReviewComment(task, filePath, lineNo, input.value);
+        input.value = "";
+        status.textContent = msg;
+      },
+    },
+    h("span", { class: "inline-comment-where" }, h("code", null, `${filePath}:${lineNo}`)),
+    input,
+    h("button", { type: "submit", class: "button primary" }, "Add to note"),
+    h("button", { type: "button", class: "plain", onclick: () => composerSlot.replaceChildren() }, "Cancel"),
+    status);
+    composerSlot.replaceChildren(box);
+    input.focus();
+  };
+
+  let oldLine = 0, newLine = 0;
+  const rendered = lines.slice(Math.max(0, start)).map((line) => {
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (hunk) {
+      oldLine = Number(hunk[1]);
+      newLine = Number(hunk[2]);
+      return h("span", { class: "hunk" }, line + "\n");
+    }
+    const kind = line[0] === "+" ? "plus" : line[0] === "-" ? "minus" : "";
+    let displayNo = "";
+    if (kind === "plus") { displayNo = String(newLine++); }
+    else if (kind === "minus") { displayNo = String(oldLine++); }
+    else if (line.length > 0) { displayNo = String(newLine); oldLine++; newLine++; }
+    const lineRef = displayNo;
+    return h("span", { class: `patch-line ${kind}`.trim() },
+      canComment && lineRef && kind !== "minus"
+        ? h("button", {
+          type: "button",
+          class: "line-comment-btn",
+          "aria-label": `Comment on ${filePath} line ${lineRef}`,
+          onclick: () => openComposer(lineRef),
+        }, "+")
+        : h("span", { class: "line-comment-pad", "aria-hidden": "true" }, " "),
+      h("span", { class: "lno", "aria-hidden": "true" }, displayNo ? displayNo.padStart(4, " ") : "    "),
+      line + "\n");
+  });
+  return [h("pre", { class: "patch", tabindex: 0 }, rendered), composerSlot];
+}
+
 function changesOf(task) {
-  return unfold(`${task.id}/changes`, "Changed files", async () => {
+  const id = `${task.id}/changes`;
+  if (layoutNow() === "workbench") opened.add(id);
+  return unfold(id, "Changed files", async () => {
     const at = `/api/tasks/${encodeURIComponent(task.id)}/changes`;
     const found = await ask(at);
     if (found.problem) return h("p", { class: "quiet" }, found.problem);
     if (!found.files.length) return h("p", { class: "quiet" }, "The branch changes no file yet.");
     return [h("p", { class: "quiet" }, `${count(found.commits.length, "commit")} from ${short(found.from)} to ${short(found.to)}`),
-      found.files.map((file) => unfold(`${task.id}/file/${file.path}`, [h("code", null, file.path), " ", h("span", { class: "quiet" }, file.added === null ? "binary" : `+${file.added} −${file.removed}`)], async () => {
+      found.files.map((file) => unfold(`${task.id}/file/${file.path}`, [
+        h("code", null, file.path), " ",
+        h("span", { class: "quiet" }, file.added === null ? "binary" : `+${file.added} -${file.removed}`),
+        file.risk?.length > 0 && [" ", h("span", { class: "risk-tag", title: `Touches: ${file.risk.join(", ")}` }, `risk: ${file.risk.join(", ")}`)],
+      ], async () => {
         const one = await ask(`${at}?file=${encodeURIComponent(file.path)}`);
         if (one.problem) return h("p", { class: "quiet" }, one.problem);
-        const lines = one.patch.split("\n");
-        const start = lines.findIndex((line) => line.startsWith("@@"));
-        return [h("pre", { class: "patch", tabindex: 0 }, lines.slice(Math.max(0, start)).map((line) => h("span", { class: line[0] === "+" ? "plus" : line[0] === "-" ? "minus" : line.startsWith("@@") ? "hunk" : "" }, line + "\n"))),
+        return [...renderPatch(task, file.path, one.patch),
           one.cut && h("p", { class: "quiet" }, "Too long to show whole. The rest is in the checkout.")];
       }, { class: "file" })), found.more > 0 && h("p", { class: "quiet" }, `${found.more} more files are not listed.`),
       h("h4", null, "Commits"), h("ul", { class: "plainlist" }, found.commits.map((commit) => h("li", null, h("code", null, short(commit.commit)), " ", commit.subject)))];
   });
+}
+
+let railFilter = "";
+
+function workbenchRail(activeTaskId) {
+  if (layoutNow() !== "workbench") return null;
+  const overview = getOverview();
+  if (!overview || !overview.tasks.length) return null;
+  const listSlot = h("div", { class: "rail-list" });
+  const drawList = () => {
+    const q = railFilter.trim().toLowerCase();
+    const matched = overview.tasks.filter((item) => !q || `${item.id} ${item.title || ""} ${item.project}`.toLowerCase().includes(q));
+    const sections = [
+      ["Needs you", matched.filter((item) => item.state === "needs_you")],
+      ["Active", matched.filter((item) => ["running", "handed_out", "stopped", "quiet", "report_in"].includes(item.state))],
+      ["Closed", matched.filter((item) => ["done", "abandoned"].includes(item.state)).slice(0, 8)],
+    ].filter(([, items]) => items.length > 0);
+    if (!sections.length) {
+      listSlot.replaceChildren(h("p", { class: "quiet" }, "No matching tasks."));
+      return;
+    }
+    listSlot.replaceChildren(...sections.map(([label, items]) => h("div", { class: "rail-group" },
+      h("h2", null, label, h("span", null, String(items.length))),
+      items.map((item) => h("a", {
+        class: `rail-item ${item.state}`,
+        href: `#/task/${encodeURIComponent(item.id)}`,
+        "aria-current": item.id === activeTaskId ? "page" : null,
+      },
+      h("span", { class: "rail-title" }, item.title || item.id),
+      h("span", { class: "rail-meta" }, item.project, " / ", STATE[item.state]))))));
+  };
+  drawList();
+  return h("aside", { class: "rail", "aria-label": "Tasks rail" },
+    h("input", {
+      type: "search",
+      class: "rail-search",
+      placeholder: "Filter tasks",
+      "aria-label": "Filter tasks in workbench rail",
+      value: railFilter,
+      oninput: (event) => { railFilter = event.target.value; drawList(); },
+    }),
+    listSlot);
 }
 
 const SOURCE = { role: "Said by a role", relay: "Seen by Relay", decision: "Decided" };
@@ -358,7 +491,8 @@ function facts(list) {
 export function task(task) {
   const rounds = task.builder_steps.total, seconds = Object.entries(task.phase_seconds).filter(([, value]) => value >= 1);
   const again = task.findings.filter((finding) => finding.steps.length > 1);
-  return h("div", { class: "page task" },
+  const rail = workbenchRail(task.id);
+  const body = h("div", { class: "page task" },
     h("div", { class: "title" }, h("p", { class: "crumb" }, h("a", { href: "#/" }, "Tasks"), " / ", task.project), h("h1", null, task.title || task.id),
       h("p", { class: "meta" }, h("span", { class: `state ${task.state}` }, icon(task.state), STATE[task.state]),
         task.running_since && h("span", null, `${role(task.phase)} at work for ${since(task.running_since)}`), h("span", null, "Changed ", when(task.updated))),
@@ -381,7 +515,8 @@ export function task(task) {
         h("section", null, h("h2", null, "Facts"), facts([["Task", h("code", null, task.id)], ["Branch", task.branch && h("code", null, task.branch)], ["Commit", task.head && h("code", null, short(task.head))], ["Based on", task.base], ["Checkout", task.checkout && h("code", null, task.checkout)],
           ["Size", task.sizing && `${task.sizing.size}${task.sizing.risky ? ", risky" : ""}${task.sizing.deploy ? ", deploys" : ""}`], ["Builder rounds", rounds > 0 && String(rounds)], ["Started", when(task.created)], ["Time in roles", seconds.length > 0 && seconds.map(([phase, value]) => `${work(phase)} ${lasted(value)}`).join(", ")]])),
         task.approvals.length > 0 && h("section", null, h("h2", null, "Decisions recorded"), h("ul", { class: "plainlist" }, task.approvals.map((approval) => h("li", null, `${role(approval.phase)} to ${role(approval.next_phase)}, `, when(approval.timestamp),
-          h("span", { class: "detail" }, approval.agent_session ? `From an agent session (${approval.agent_session})` : `From ${approval.via === "dashboard" ? "the dashboard" : "a terminal"}. Who it was is not verified.`), approval.note && h("span", { class: "detail" }, `“${approval.note}”`))))))));
+          h("span", { class: "detail" }, approval.agent_session ? `From an agent session (${approval.agent_session})` : `From ${approval.via === "dashboard" ? "the dashboard" : "a terminal"}. Who it was is not verified.`), approval.note && h("span", { class: "detail" }, `“${approval.note}”`)))))));
+  return rail ? h("div", { class: "workbench-shell" }, rail, body) : body;
 }
 
 // ---------------------------------------------------------------------------
@@ -481,7 +616,7 @@ export function system({ health, settings }) {
     h("section", null, h("h2", null, "This Relay"), facts([["Version", settings.version], ["Installed", settings.live ? h("code", null, settings.live) : "not installed; running from a checkout"], ["Home", h("code", null, settings.home)],
       ["Can go back to", settings.kept.filter((one) => one !== settings.live).length ? [settings.kept.filter((one) => one !== settings.live).map((one) => h("code", { class: "stack" }, one)), command("relay rollback")] : "no earlier version is kept"]])),
     h("section", null, h("h2", null, "Works with"), h("ul", { class: "ready" }, settings.integrations.map((one) => h("li", { class: one.found ? "yes" : "unknown" }, icon(one.found ? "done" : "unknown"), h("span", null, h("b", null, one.name), ` ${one.found ? "found" : "not found"}, for ${one.for}`))))),
-    h("section", null, h("h2", null, "Roles"), h("dl", { class: "roles" }, settings.roles.map((one) => h("div", null, h("dt", null, role(one.name)), h("dd", null, one.description, h("span", { class: "detail" }, one.permission === "bypassPermissions" ? "Runs without asking permission" : `Permission mode ${one.permission}`, `, for up to ${count(one.minutes, "minute")}.`)))))),
+    h("section", null, h("h2", null, "Roles"), h("dl", { class: "roles" }, settings.roles.map((one) => h("div", null, h("dt", null, role(one.name)), h("dd", null, one.description, h("span", { class: "detail" }, `Runner: ${one.provider || "claude"}${one.sandbox ? ` (${one.sandbox})` : ""}${one.model ? `, model ${one.model}` : ""}. `, one.permission === "bypassPermissions" ? "Runs without asking permission" : `Permission mode ${one.permission}`, `, for up to ${count(one.minutes, "minute")}.`)))))),
     h("section", null, h("h2", null, "Settings"), h("p", { class: "quiet" }, "From config.yaml in Relay's home. Change them there."),
       h("div", { class: "scroll", tabindex: 0 }, h("table", { class: "wide settings" }, h("thead", null, h("tr", null, ["Setting", "In use", "Default"].map((name) => h("th", { scope: "col" }, name)))),
         h("tbody", null, settings.settings.map((one) => h("tr", { class: one.changed ? "own" : "" }, h("td", null, h("code", null, one.name)), h("td", { "data-name": "In use" }, value(one.value)), h("td", { class: "quiet", "data-name": "Default" }, one.known ? (one.changed ? value(one.default) : "same") : "not a setting Relay knows"))))))));

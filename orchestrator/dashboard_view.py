@@ -35,9 +35,11 @@ import doctor
 import gate_card
 import install_layout
 import markdown_blocks
+import providers
 import read_api
 import registry
 import report_reader
+import risk_hint
 import run_state
 import running
 import settings
@@ -303,8 +305,10 @@ def task(task_id: str, config: dict) -> dict:
     reports = board_view._Reports(task_id)
     head = None if gone else audit_ledger.current_head(checkout)
     commits = _step_commits(task_id)
+    step_providers = _step_providers(task_id)
     runs = {run["step"]: run for run in status["test_runs"]}
-    steps = [_step(step, reports, runs.get(step["step"]), commits.get(step["step"])) for step in status["history"]]
+    steps = [_step(step, reports, runs.get(step["step"]), commits.get(step["step"]),
+                   step_providers.get(step["step"])) for step in status["history"]]
     latest = status["latest_step"]
     for step in steps:
         step["open"] = bool(latest and not latest["recorded"] and step["step"] == latest["step"])
@@ -328,7 +332,8 @@ def task(task_id: str, config: dict) -> dict:
             "timeline": timeline(task_id)}
 
 
-def _step(step: dict, reports, run: dict | None, commit: str | None) -> dict:
+def _step(step: dict, reports, run: dict | None, commit: str | None,
+          runner: dict | None = None) -> dict:
     read = reports.get(step["artifact"]) if step.get("artifact") else None
     report = read["report"] if read else None
     findings = [{"severity": finding["severity"], "text": finding["statement"], "place": finding["place"]}
@@ -338,7 +343,30 @@ def _step(step: dict, reports, run: dict | None, commit: str | None) -> dict:
             "seconds": step["duration_seconds"], "report": step.get("artifact") if read else None,
             "summary": (report or {}).get("summary_line"), "findings": findings,
             "findings_complete": bool(report and report["findings_complete"]) if report and report["rated"] else None,
-            "commit": commit, "run": _run(run)}
+            "commit": commit, "run": _run(run),
+            "provider": (runner or {}).get("provider"),
+            "model": (runner or {}).get("model"),
+            "sandbox": (runner or {}).get("sandbox")}
+
+
+def _step_providers(task_id: str) -> dict[int, dict]:
+    """The provider, model and sandbox recorded when each step's role ended."""
+    conn = settings.get_db_connection()
+    found: dict[int, dict] = {}
+    for step_num, raw in conn.execute(
+            "SELECT step, payload FROM events WHERE task_id = ? AND event_type = ? AND step IS NOT NULL ORDER BY id",
+            (task_id, db.EVENT_ROLE_ENDED)):
+        try:
+            payload = json.loads(raw) if raw else {}
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(payload, dict) and payload.get("provider"):
+            found[step_num] = {
+                "provider": payload.get("provider"),
+                "model": payload.get("model"),
+                "sandbox": payload.get("sandbox"),
+            }
+    return found
 
 
 def _run(run: dict | None) -> dict | None:
@@ -511,7 +539,9 @@ def _event_words(event_type: str, phase, step, verdict, payload: dict) -> tuple[
         if payload.get("stopped"):
             return "decision", f"{role} was stopped before it finished", None
         code = payload.get("exit_code")
-        return "relay", f"{role}'s process ended" + ("" if code == 0 else f" with exit code {code}"), None
+        runner = [x for x in (payload.get("provider"), payload.get("model")) if x]
+        via = f" ({', '.join(runner)})" if runner and (payload.get("provider") != "claude" or payload.get("model")) else ""
+        return "relay", f"{role}'s process ended{via}" + ("" if code == 0 else f" with exit code {code}"), None
     if event_type == db.EVENT_STEP_RESUMED:
         return "relay", f"{role} started on step {step}", None
     if event_type == db.EVENT_TIME_LIMIT_STOP:
@@ -657,8 +687,13 @@ def changes(task_id: str, config: dict, path: str | None = None) -> dict:
     for entry in (numbers or "").split("\0"):
         parts = entry.split("\t", 2)
         if len(parts) == 3:
+            matched_risk = [
+                category for category in risk_hint.RISK_CATEGORIES
+                if any(risk_hint.matches(parts[2], pat) for pat in risk_hint.DEFAULT_PATTERNS[category])
+            ]
             files.append({"path": parts[2], "added": int(parts[0]) if parts[0].isdigit() else None,
-                          "removed": int(parts[1]) if parts[1].isdigit() else None})
+                          "removed": int(parts[1]) if parts[1].isdigit() else None,
+                          "risk": matched_risk})
     commits = [dict(zip(("commit", "subject", "at"), line.split("\x1f"))) for line in (log or "").splitlines()]
     return {"files": files[:MOST_FILES], "more": max(0, len(files) - MOST_FILES), "commits": commits,
             "from": fork, "to": last, "problem": "git could not compare the branch with its base" if numbers is None else None}
@@ -696,9 +731,15 @@ def settings_view(config: dict) -> dict:
         described = re.search(r"^description:\s*(.+)$", path.read_text(errors="replace")[:4000], re.MULTILINE)
         launch = agents.launch_settings(path.stem, config)
         roles.append({"name": path.stem, "description": described.group(1).strip() if described else None,
+                      "provider": launch.provider,
+                      "sandbox": providers.effective_sandbox(path.stem, launch.provider, launch.sandbox),
+                      "model": launch.model,
                       "permission": launch.permission_mode, "minutes": launch.timeout_seconds // 60})
     integrations = [{"name": name, "found": shutil.which(program) is not None, "for": what}
                     for name, program, what in (("Claude Code", "claude", "running roles"),
+                                                ("Codex", "codex", "running roles in read-only or write sandboxes"),
+                                                ("Antigravity (agy)", "agy", "running Gemini roles"),
+                                                ("Grok", "grok", "running adversarial review or security roles"),
                                                 ("Git", "git", "everything"),
                                                 ("GitHub CLI", "gh", "opening pull requests in some roles"))]
     return {"version": VERSION, "live": live, "running": settings.VERSION_ID, "kept": list(kept),

@@ -309,3 +309,20 @@ def test_text_from_a_task_is_never_markup(tmp_path, open_page):
         shown = open_page(dashboard).show(f"/task/{FIX}")
         assert shown.locator("main img, main script, main a[href^=javascript]").count() == 0
         assert "<img src=x" in shown.locator("main").inner_text()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_optional_workbench_toggle_renders_three_pane_layout_and_toggles_back(filled, open_page, theme):
+    page = open_page(filled, width=1440, height=900, theme=theme)
+    shown = page.show(f"/task/{DESIGN}")
+    assert shown.locator("#layout-toggle").inner_text() == "View: Inbox"
+    assert shown.locator("aside.rail").count() == 0
+
+    shown.locator("#layout-toggle").click()
+    shown.locator("aside.rail").wait_for()
+    assert shown.locator("#layout-toggle").inner_text() == "View: Workbench"
+    page.check(f"workbench-{theme}")
+
+    shown.locator("#layout-toggle").click()
+    shown.locator("aside.rail").wait_for(state="detached")
+    assert shown.locator("#layout-toggle").inner_text() == "View: Inbox"

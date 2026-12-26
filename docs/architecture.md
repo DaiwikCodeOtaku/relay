@@ -4,15 +4,15 @@ Relay is one Python package with one dependency (PyYAML), a SQLite file, and a f
 
 ```mermaid
 flowchart LR
-    you([You]) --> cli[relay command]
-    you --> page[Dashboard]
+    you([You]) --> cli[relay CLI]
+    you -. optional UI .-> page["Dashboard (Inbox or Workbench)"]
     page -->|reads| api[Read API]
     page -->|runs| cli
     cli --> route[Routing table]
-    cli --> ledger[(Ledger)]
+    cli --> ledger[(SQLite Ledger)]
     cli --> tests[Your tests and checks]
-    cli --> role[Claude Code, one role]
-    role --> report[/Report/]
+    cli --> adapters["Role adapters (Claude, Codex, agy, Grok, custom)"]
+    adapters --> report[/Report/]
     report --> cli
     api --> ledger
 ```
@@ -23,8 +23,9 @@ flowchart LR
 - **Task folders** (`tasks/<id>/`) hold the brief, each role's report and the test logs. People read these. Relay reads a report's header and its rated findings, and routes on the header.
 - **Routing** ([`routing.py`](../orchestrator/routing.py)) is one table: this phase and this verdict lead there. `relay next` and the read API share it, so what is shown is what would happen.
 - **Roles** (`agents/*.md`) are prompts with fixed verdicts. A role never writes to the ledger and never chooses the next role.
+- **Role adapters** (`providers.py`) launch each role with `claude` by default, or with `codex`, `agy`, `grok`, or a `custom` command configured in Relay's central `config.yaml`, recording the provider, model and sandbox mode on each step event.
 - **The read API** ([json-api.md](json-api.md)) is the only way the dashboard or another program reads state. It opens the ledger read-only.
-- **The dashboard** (`orchestrator/dashboard*`) is a standard-library web server and three JavaScript files. To change something it runs `relay` as you would.
+- **The dashboard** (`orchestrator/dashboard*`) is an optional standard-library web server and three zero-build JavaScript files, switchable between the classic Inbox view and a 3-pane Workbench view with inline diff comments. To change something it runs `relay` as you would.
 
 ## The life of a step
 

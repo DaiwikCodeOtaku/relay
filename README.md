@@ -19,7 +19,7 @@ An agent that says "done, all tests pass" is making a claim. Relay checks it. It
   <img alt="The Relay dashboard: five tasks waiting for a decision, each with its question and the steps it went through" src="docs/images/overview-light.png">
 </picture>
 
-It runs on your computer, on top of [Claude Code](https://code.claude.com/docs/en/overview). There is no service and no account of its own.
+It runs on your computer, with [Claude Code](https://code.claude.com/docs/en/overview) by default and optional per-role adapters for Codex, Antigravity (`agy`), Grok, or any custom CLI. There is no service and no account of its own. Every workflow works purely from the CLI, or through the optional local web dashboard (switchable between the lightweight Inbox view and a 3-pane Workbench view).
 
 ## See it work first
 
@@ -57,7 +57,7 @@ relay new cap-title-length --repo my-project --size fix --risky no \
 relay dashboard
 ```
 
-`relay new` writes the brief, makes a branch in a checkout of its own beside your work, and starts the first role. `relay run cap-title-length` then goes on, role after role, until the task is finished or needs you. The dashboard does all of this with buttons.
+`relay new` writes the brief, makes a branch in a checkout of its own beside your work, and starts the first role. `relay run cap-title-length` then goes on, role after role, until the task is finished or needs you. The web dashboard (`relay dashboard`) is completely optional: use the CLI alone, the default lightweight Inbox view, or toggle **View: Workbench** in the top bar for a 3-pane cockpit with an always-on task rail, inline diff line comments, and a sticky decision bar.
 
 When it is done the work is on a branch in your repository. Relay does not push it, merge it or deploy it.
 
@@ -130,12 +130,13 @@ A legacy `pentest` phase still loads from old tasks; nothing routes into it.
 
 ## Running roles automatically
 
-With `--auto` or `relay run`, and from the dashboard, Relay starts each role itself with `claude --agent <Role> --print <prompt>`. What each role runs with is Relay's own config, `~/Projects/.relay/config.yaml`, which every installed version shares (every setting is shown in [`orchestrator/config.example.yaml`](orchestrator/config.example.yaml)). A repo's profile cannot set any of it, so a task's branch cannot change how its own roles run.
+With `--auto` or `relay run`, and from the dashboard, Relay starts each role using the provider set in Relay's own config, `~/Projects/.relay/config.yaml`, which every installed version shares (every setting is shown in [`orchestrator/config.example.yaml`](orchestrator/config.example.yaml)). A repo's profile cannot set any of it, so a task's branch cannot change how its own roles run.
 
-- **Permission mode.** Every role's call says `--permission-mode bypassPermissions`, because a permission prompt under `--print` cannot be answered from anywhere. The roles that only write reports (Designer, Architect, Reviewer, Security, Ops, Arbiter) keep Bash, to run tests and git; the hook in their role files fences only Write, so under bypass only the role files' words keep them read-only through the shell. Change one role's mode under `roles:`, for example `roles: {ops: {permission_mode: dontAsk}}`; a mode Claude Code does not accept is warned about and the default is used.
-- **Security beside the Reviewer.** On a risky task, `--auto` starts Security with the Reviewer on the Builder's commit. A Reviewer pass makes Security's report the next step; a Security pass is not repeated after the Tester unless the branch has moved. `parallel_gates: false` turns it off.
+- **Multi-model providers.** Default is `claude` (`claude --agent <Role> --print <prompt>`). Any role can be assigned to `codex` (defaults to `-s read-only -o <artifact>` on review, security, arbiter and planning roles, and `workspace-write` on Builder/Tester), `agy`, `grok`, or a `custom` argv command list. Each step's provider, model and sandbox mode are recorded in the SQLite ledger.
+- **Permission mode.** Every Claude role's call says `--permission-mode bypassPermissions`, because a permission prompt under `--print` cannot be answered from anywhere. The roles that only write reports (Designer, Architect, Reviewer, Security, Ops, Arbiter) keep Bash, to run tests and git; the hook in their role files fences only Write, so under bypass only the role files' words keep them read-only through the shell. Change one role's mode under `roles:`, for example `roles: {ops: {permission_mode: dontAsk}}`; a mode Claude Code does not accept is warned about and the default is used.
+- **Security beside the Reviewer.** On a risky task, `--auto` starts Security with the Reviewer on the Builder's commit (even across different providers, such as Codex Reviewer beside Grok Security). A Reviewer pass makes Security's report the next step; a Security pass is not repeated after the Tester unless the branch has moved. `parallel_gates: false` turns it off.
 - **Time limit.** A role still running after `agent_timeout_seconds` (7200, two hours; per role, `roles.<role>.timeout_seconds`) is stopped with every process in its group, and Relay prints how long it ran and which setting to raise. The task stops for you with the choices start it again, move it to a phase, or abort. Nothing the stopped role left is routed on.
-- **Model and effort.** `model:` and `effort:` apply to every role; `roles.<role>.model` and `roles.<role>.effort` override them for one role. Unset means Claude Code's own default.
+- **Model and effort.** `model:` and `effort:` apply to every role; `roles.<role>.model` and `roles.<role>.effort` override them for one role. Unset means the provider's own default.
 
 Without `--auto`, Relay prints the prompt and you run the role in a session of your own, with that session's permissions, model and effort, and no time limit.
 

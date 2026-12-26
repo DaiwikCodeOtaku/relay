@@ -280,3 +280,20 @@ def test_every_event_has_words():
     for name in [value for key, value in vars(db).items() if key.startswith("EVENT_")]:
         source, words, _ = dashboard_view._event_words(name, "builder", 1, None, {})
         assert source in ("role", "relay", "decision") and words
+
+
+def test_changes_includes_risk_categories_and_settings_exposes_providers(shown, monkeypatch, tmp_path):
+    changes = shown.get(f"/api/tasks/{FIX}/changes")
+    for entry in changes["files"]:
+        assert isinstance(entry.get("risk"), list)
+
+    monkeypatch.setattr(dashboard_view.settings, "RELAY_HOME", tmp_path)
+    cfg = {"roles": {"reviewer": {"provider": "codex", "model": "o3"}, "security": {"provider": "grok"}}}
+    view = dashboard_view.settings_view(cfg)
+    by_role = {r["name"]: r for r in view["roles"]}
+    assert by_role["reviewer"]["provider"] == "codex"
+    assert by_role["reviewer"]["sandbox"] == "read-only"
+    assert by_role["reviewer"]["model"] == "o3"
+    assert by_role["security"]["provider"] == "grok"
+    integration_names = {i["name"] for i in view["integrations"]}
+    assert {"Claude Code", "Codex", "Antigravity (agy)", "Grok", "Git"}.issubset(integration_names)
