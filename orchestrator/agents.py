@@ -462,6 +462,18 @@ def launch_settings(phase: str, config: dict) -> LaunchSettings:
             f"Warning: roles.{phase}.provider is 'custom' without a valid command list; "
             f"using {providers.DEFAULT_PROVIDER}.")
         provider = providers.DEFAULT_PROVIDER
+    if provider == "codex" and phase == "builder" and sandbox != "danger-full-access":
+        warnings.append(
+            "Warning: codex workspace-write blocks git commits needed by Builder; "
+            "set roles.builder.sandbox: danger-full-access or use another provider. "
+            f"Using {providers.DEFAULT_PROVIDER}.")
+        provider = providers.DEFAULT_PROVIDER
+        sandbox = None
+    if sandbox is not None and provider in ("claude", "grok", "custom"):
+        warnings.append(
+            f"Warning: roles.{phase}.sandbox ({sandbox!r}) is not enforced by provider "
+            f"{provider!r}; ignored.")
+        sandbox = None
     return LaunchSettings(model, effort, permission_mode, timeout_seconds, tuple(warnings),
                           _timeout_source(phase, own, config), autocompact_pct,
                           provider, sandbox, custom_command)
@@ -469,14 +481,18 @@ def launch_settings(phase: str, config: dict) -> LaunchSettings:
 
 def role_env(launch: LaunchSettings, base_env: dict[str, str] | None = None) -> dict[str, str] | None:
     """Process environment for a role subprocess, or None to inherit unchanged.
-    What a role records did not come by way of the dashboard that started it."""
+    What a role records did not come by way of the dashboard that started it,
+    and non-Claude providers always receive RELAY_SESSION so any Relay command
+    they invoke is marked as coming from an agent session, never an owner."""
     env = dict(os.environ if base_env is None else base_env)
-    if launch.autocompact_pct is None and "RELAY_VIA" not in env:
+    non_claude = launch.provider != providers.DEFAULT_PROVIDER
+    if launch.autocompact_pct is None and "RELAY_VIA" not in env and not non_claude:
         return None
     env.pop("RELAY_VIA", None)
-    if launch.autocompact_pct is None:
-        return env
-    env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(launch.autocompact_pct)
+    if non_claude and not env.get("RELAY_SESSION"):
+        env["RELAY_SESSION"] = f"Relay {launch.provider}"
+    if launch.autocompact_pct is not None:
+        env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(launch.autocompact_pct)
     return env
 
 
@@ -588,9 +604,16 @@ def _stop_group_whatever_comes(role: subprocess.Popen) -> None:
     _stop_group(role)
 
 
-def _prepare_io(stdin_text: str | None, capture_stdout: bool):
+def _prepare_io(stdin_text: str | None, capture_stdout: bool, capture_artifact: Path | None = None):
     """Open anonymous temp files for stdin/stdout when needed so subprocess
-    I/O never deadlocks on OS pipe buffers and leaves nothing behind on disk."""
+    I/O never deadlocks on OS pipe buffers and leaves nothing behind on disk.
+    Any pre-existing non-symlink file at `capture_artifact` is cleared before
+    launching so a stale report can never survive an empty or failed capture."""
+    if capture_artifact is not None and not capture_artifact.is_symlink():
+        try:
+            capture_artifact.unlink(missing_ok=True)
+        except OSError:
+            pass
     stdin_file = None
     stdout_file = None
     if stdin_text is not None:
@@ -639,7 +662,7 @@ def run_role(command: list[str], cwd: str | None, timeout_seconds: int, *,
     started = time.monotonic()
     ending_signal = None
     capture_stdout = capture_artifact is not None and not provider_writes_artifact
-    stdin_file, stdout_file = _prepare_io(stdin_text, capture_stdout)
+    stdin_file, stdout_file = _prepare_io(stdin_text, capture_stdout, capture_artifact)
     popen_kwargs: dict = {"cwd": cwd, "env": env, "start_new_session": True}
     if stdin_file is not None:
         popen_kwargs["stdin"] = stdin_file
@@ -714,7 +737,9 @@ def run_roles_together(launches: list[RoleLaunch]) -> list[RoleRun]:
     roles: list[subprocess.Popen] = []
     runs: list[RoleRun | None] = [None] * len(launches)
     io_pairs = [
-        _prepare_io(launch.stdin_text, launch.capture_artifact is not None and not launch.provider_writes_artifact)
+        _prepare_io(launch.stdin_text,
+                    launch.capture_artifact is not None and not launch.provider_writes_artifact,
+                    launch.capture_artifact)
         for launch in launches
     ]
     try:
@@ -782,10 +807,13 @@ def _announce_launch(phase: str, launch: LaunchSettings, cwd: str | None) -> Non
 @dataclass(frozen=True)
 class AlongsideRun:
     """How the role started beside the step's own role ended, and the limit
-    it had."""
+    and runner provenance it had."""
     run: RoleRun
     limit_seconds: int
     limit_source: str
+    provider: str | None = None
+    model: str | None = None
+    sandbox: str | None = None
 
 
 def _record_the_end(task_id: str, phase: str, step: int | None, run: RoleRun, config: dict, *,
@@ -836,7 +864,10 @@ def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dic
     finally:
         awake.release(task_dir)
     _record_the_end(task_id, phase, step, run, config, launch=launch, invocation=inv)
-    alongside = AlongsideRun(other_run, other_launch.timeout_seconds, other_launch.timeout_source)
+    alongside = AlongsideRun(
+        other_run, other_launch.timeout_seconds, other_launch.timeout_source,
+        provider=other_inv.provider, model=other_launch.model, sandbox=other_inv.sandbox,
+    )
     if run.timed_out:
         return _stop_after_time_limit(phase, task_id, step, run, launch.timeout_seconds, config,
                                       limit_source=launch.timeout_source), alongside

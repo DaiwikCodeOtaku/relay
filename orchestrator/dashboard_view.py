@@ -32,6 +32,7 @@ import base_trust
 import board_view
 import db
 import doctor
+import evidence
 import gate_card
 import install_layout
 import markdown_blocks
@@ -683,13 +684,16 @@ def changes(task_id: str, config: dict, path: str | None = None) -> dict:
                 "problem": "git could not show this file" if patch is None else None}
     numbers = _git(folder, "diff", *safe, "--numstat", "-z", fork, last)
     log = _git(folder, "log", "--no-show-signature", "--max-count=50", "--format=%H%x1f%s%x1f%cI", f"{fork}..{last}")
+    base_data, _ = evidence.profile_at(Path(folder), fork)
+    additions, _ = risk_hint.profile_additions(base_data)
+    patterns = risk_hint.patterns_for(additions)
     files = []
     for entry in (numbers or "").split("\0"):
         parts = entry.split("\t", 2)
         if len(parts) == 3:
             matched_risk = [
                 category for category in risk_hint.RISK_CATEGORIES
-                if any(risk_hint.matches(parts[2], pat) for pat in risk_hint.DEFAULT_PATTERNS[category])
+                if any(risk_hint.matches(parts[2], pat) for pat in patterns[category])
             ]
             files.append({"path": parts[2], "added": int(parts[0]) if parts[0].isdigit() else None,
                           "removed": int(parts[1]) if parts[1].isdigit() else None,

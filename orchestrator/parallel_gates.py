@@ -169,6 +169,12 @@ def record_ran(task_id: str, reviewer_step: int, commit: str,
                "report": holding_name(reviewer_step), "outcome": outcome, "verdict": verdict,
                "exit_code": run.returncode, "duration_seconds": run.ran_seconds,
                "limit_seconds": alongside.limit_seconds, "limit_source": alongside.limit_source}
+    if alongside.provider:
+        payload["provider"] = alongside.provider
+    if alongside.model:
+        payload["model"] = alongside.model
+    if alongside.sandbox:
+        payload["sandbox"] = alongside.sandbox
     _record(task_id, payload)
     return payload
 
@@ -185,7 +191,8 @@ def ran_lines(record: dict) -> list[str]:
                                             record["limit_seconds"], record["limit_source"]),
                 "The task is not stopped: Security runs in its usual place."]
     if record["exit_code"] not in (0, None):
-        why = f"claude exited with code {record['exit_code']}"
+        runner = record.get("provider") or "claude"
+        why = f"{runner} exited with code {record['exit_code']}"
     else:
         why = "it left no report with a verdict Relay can read"
     return [f"Security, started beside the Reviewer, did not finish: {why}.",

@@ -12,6 +12,7 @@ Relay's own `config.yaml` controls how roles run.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -84,6 +85,22 @@ def is_safe_custom_executable(executable: str) -> bool:
     if "/" in executable or "\\" in executable:
         return Path(executable).is_absolute()
     return True
+
+
+def resolve_custom_executable(executable: str) -> str:
+    """Resolve `executable` to an absolute path using only absolute PATH
+    directories so a relative PATH entry (such as `.`) can never resolve an
+    executable from inside a task worktree."""
+    if not is_safe_custom_executable(executable):
+        raise ValueError(f"custom command executable must be absolute or a bare name on PATH (got {executable!r})")
+    if Path(executable).is_absolute():
+        return str(Path(executable))
+    safe_dirs = [entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+                 if entry and Path(entry).is_absolute()]
+    found = shutil.which(executable, path=os.pathsep.join(safe_dirs)) if safe_dirs else None
+    if not found or not Path(found).is_absolute():
+        raise ValueError(f"custom command executable {executable!r} was not found in any absolute PATH directory")
+    return str(Path(found).resolve())
 
 
 def role_definition_path(phase: str) -> Path | None:
@@ -259,13 +276,16 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
             emit_report_to_stdout=(read_only and resolved_artifact is not None),
         )
         command = [
-            "codex", "exec", "--ephemeral", "--skip-git-repo-check",
+            "codex", "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
             "-c", "project_doc_max_bytes=0",
             "-c", "project_doc_fallback_filenames=[]",
             "-s", sandbox or "read-only",
         ]
         if cwd:
-            command += ["-C", cwd]
+            # Force the task worktree untrusted so branch-local .codex/config.toml
+            # cannot supply reviewer instructions even when a parent folder is trusted.
+            cwd_key = json.dumps(str(Path(cwd).resolve()))
+            command += ["-c", f'projects.{cwd_key}.trust_level="untrusted"', "-C", cwd]
         if launch.model:
             command += ["-m", launch.model]
         if launch.effort:
@@ -351,10 +371,7 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
         template = getattr(launch, "custom_command", None)
         if not template:
             raise ValueError(f"provider 'custom' for phase '{phase}' requires a non-empty command list")
-        exe = template[0]
-        if not is_safe_custom_executable(exe):
-            raise ValueError(f"custom command executable must be absolute or a bare name on PATH (got {exe!r})")
-        resolved_exe = exe if Path(exe).is_absolute() else (shutil.which(exe) or exe)
+        resolved_exe = resolve_custom_executable(template[0])
         configured_sb = getattr(launch, "sandbox", None)
         read_only = configured_sb == "read-only"
         role_body = read_role_instructions(phase)
@@ -410,10 +427,13 @@ def configured_provider_binaries(config: dict) -> list[tuple[str, str]]:
             seen.add(item)
             found.append(item)
 
-    _add(config.get("provider"), config.get("command"))
+    global_provider = config.get("provider")
+    _add(global_provider, config.get("command"))
     roles = config.get("roles")
     if isinstance(roles, dict):
         for entry in roles.values():
             if isinstance(entry, dict):
-                _add(entry.get("provider"), entry.get("command"))
+                role_provider = entry.get("provider") or global_provider
+                role_command = entry.get("command") or config.get("command")
+                _add(role_provider, role_command)
     return found

@@ -330,9 +330,11 @@ function stepOf(task, step) {
 }
 
 function appendReviewComment(task, filePath, lineNo, text) {
-  const safePath = String(filePath).replace(/[\r\n`]+/g, " ").trim();
+  const rawPath = String(filePath);
+  const formattedPath = /[\r\n`]/.test(rawPath) ? JSON.stringify(rawPath) : `\`${rawPath}:${lineNo}\``;
+  const where = /[\r\n`]/.test(rawPath) ? `${formattedPath} (line ${lineNo})` : formattedPath;
   const safeText = String(text).replace(/[\r\n]+/g, " ").trim();
-  const entry = `- \`${safePath}:${lineNo}\`: ${safeText}`;
+  const entry = `- ${where}: ${safeText}`;
   const noteField = document.getElementById("note");
   if (noteField) {
     noteField.value = noteField.value.trim() ? `${noteField.value.trimEnd()}\n${entry}` : entry;
@@ -367,11 +369,13 @@ function renderPatch(task, filePath, patchText) {
     const status = h("span", { class: "quiet", role: "status" });
     const box = h("form", {
       class: "inline-comment",
+      oninput: () => { box.dataset.touched = "1"; },
       onsubmit: (event) => {
         event.preventDefault();
         if (!input.value.trim()) { input.focus(); return; }
         const msg = appendReviewComment(task, filePath, lineNo, input.value);
         input.value = "";
+        delete box.dataset.touched;
         status.textContent = msg;
       },
     },

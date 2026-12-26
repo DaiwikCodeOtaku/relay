@@ -110,13 +110,21 @@ def test_codex_reviewer_defaults_to_read_only_with_output_file_and_stdin(isolate
     assert "READ-ONLY OUTPUT RULE" in inv.stdin_text
 
 
-def test_codex_builder_defaults_to_workspace_write_and_add_dir(isolated_tasks):
-    config = {"roles": {"builder": {"provider": "codex"}}}
+def test_codex_builder_requires_explicit_danger_full_access_for_commits(isolated_tasks):
+    # Default Codex Builder warns and falls back to claude because workspace-write
+    # blocks .git commits inside a linked worktree.
+    fallback = agents.launch_settings("builder", {"roles": {"builder": {"provider": "codex"}}})
+    assert fallback.provider == "claude"
+    assert any("git commits" in w for w in fallback.warnings)
+
+    # Explicit danger-full-access runs Codex Builder cleanly with --add-dir.
+    config = {"roles": {"builder": {"provider": "codex", "sandbox": "danger-full-access"}}}
     launch = agents.launch_settings("builder", config)
     prompt = _prompt_with_artifact(isolated_tasks, "03-builder.md")
     inv = agents.role_invocation("builder", "Builder", prompt, launch, cwd="/repo/wt", task_id=TASK)
 
-    assert inv.sandbox == "workspace-write"
+    assert inv.provider == "codex"
+    assert inv.sandbox == "danger-full-access"
     assert inv.capture_artifact is None
     assert inv.provider_writes_artifact is False
     assert "-o" not in inv.command
@@ -158,14 +166,16 @@ def test_grok_security_uses_system_prompt_file_and_plan_mode(isolated_tasks):
     assert inv.capture_artifact == (isolated_tasks / "05-security.md").resolve()
 
 
-def test_custom_provider_expands_safe_placeholders(isolated_tasks):
+def test_custom_provider_expands_safe_placeholders(isolated_tasks, tmp_path):
+    runner = tmp_path / "my-runner"
+    runner.write_text("#!/bin/sh\nexit 0\n")
+    runner.chmod(0o755)
     config = {
         "roles": {
             "reviewer": {
                 "provider": "custom",
-                "sandbox": "read-only",
                 "model": "local-70b",
-                "command": ["my-runner", "--dir", "{cwd}", "--model", "{model}", "--out", "{artifact}"],
+                "command": [str(runner), "--dir", "{cwd}", "--model", "{model}", "--out", "{artifact}"],
             }
         }
     }
@@ -174,10 +184,10 @@ def test_custom_provider_expands_safe_placeholders(isolated_tasks):
     inv = agents.role_invocation("reviewer", "Reviewer", prompt, launch, cwd="/repo/wt", task_id=TASK)
 
     assert inv.command == [
-        "my-runner", "--dir", "/repo/wt", "--model", "local-70b",
+        str(runner), "--dir", "/repo/wt", "--model", "local-70b",
         "--out", str((isolated_tasks / "04-reviewer.md").resolve()),
     ]
-    assert inv.capture_artifact == (isolated_tasks / "04-reviewer.md").resolve()
+    assert inv.sandbox is None
 
 
 # ---------------------------------------------------------------------------
@@ -346,3 +356,32 @@ def test_codex_review_regressions_relative_exec_parallel_path_stale_report_and_c
     fresh = "---\ntask_id: multi-model\nverdict: changes_requested\n---\nReal findings.\n"
     assert providers.finalize_captured_artifact(target, fresh, provider_writes_artifact=False) is True
     assert "verdict: changes_requested" in target.read_text()
+
+    # 5. Stale report is deleted BEFORE launching a captured role so empty stdout cannot revive it.
+    target.write_text("---\ntask_id: multi-model\nverdict: approved\n---\nStale approval.\n")
+    run = agents.run_role(["/bin/sh", "-c", "echo 'no frontmatter'"], str(tmp_path), 10, capture_artifact=target)
+    assert run.returncode == 0
+    assert not target.exists()
+
+    # 6. Non-Claude providers receive RELAY_SESSION so they cannot record owner sign-offs.
+    grok_launch = agents.launch_settings("security", {"roles": {"security": {"provider": "grok"}}})
+    env = agents.role_env(grok_launch, base_env={"PATH": "/usr/bin"})
+    assert env is not None and env.get("RELAY_SESSION") == "Relay grok"
+
+    # 7. Global provider: custom with per-role command is discovered by configured_provider_binaries.
+    bins = providers.configured_provider_binaries({
+        "provider": "custom",
+        "roles": {"reviewer": {"command": ["/usr/bin/true"]}},
+    })
+    assert ("custom", "/usr/bin/true") in bins
+
+    # 8. Relative PATH entry (.) can never resolve a custom bare executable from cwd.
+    old_path = os.environ.get("PATH", "")
+    (tmp_path / "sneaky").write_text("#!/bin/sh\nexit 0\n")
+    (tmp_path / "sneaky").chmod(0o755)
+    try:
+        os.environ["PATH"] = f".{os.pathsep}/nonexistent-dir"
+        with pytest.raises(ValueError, match="absolute PATH"):
+            providers.resolve_custom_executable("sneaky")
+    finally:
+        os.environ["PATH"] = old_path
