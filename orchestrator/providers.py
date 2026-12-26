@@ -62,16 +62,28 @@ class PreparedInvocation:
 
 
 def effective_sandbox(phase: str, provider: str, configured_sandbox: str | None) -> str | None:
-    """The sandbox mode passed to `provider` for `phase`. Claude uses its
-    installed role Write hook rather than a CLI sandbox flag, so its default
-    stays None unless explicitly configured."""
-    if configured_sandbox:
-        return configured_sandbox
-    if provider == "claude":
-        return None
-    if provider in ("codex", "agy", "grok"):
-        return "read-only" if phase in READ_ONLY_PHASES else "workspace-write"
+    """The sandbox mode actually enforced by `provider` for `phase`.
+    Only providers whose CLI enforces a sandbox flag (`codex -s`, `agy --sandbox`)
+    report a sandbox mode here; `claude` and `grok` return None so the ledger
+    never records a confinement stronger than what the CLI applied."""
+    if provider == "codex":
+        return configured_sandbox or ("read-only" if phase in READ_ONLY_PHASES else "workspace-write")
+    if provider == "agy":
+        mode = configured_sandbox or ("read-only" if phase in READ_ONLY_PHASES else "workspace-write")
+        return mode if mode in ("read-only", "workspace-write") else None
     return None
+
+
+def is_safe_custom_executable(executable: str) -> bool:
+    """True when `executable` is either an absolute path or a bare command name
+    (no path separators, never `./runner` resolved inside a task worktree)."""
+    if not isinstance(executable, str) or not executable.strip():
+        return False
+    if executable in (".", ".."):
+        return False
+    if "/" in executable or "\\" in executable:
+        return Path(executable).is_absolute()
+    return True
 
 
 def role_definition_path(phase: str) -> Path | None:
@@ -103,8 +115,9 @@ def read_role_instructions(phase: str) -> str:
 
 def resolve_artifact_path(prompt: str, task_id: str | None) -> Path | None:
     """Extract the task's handoff artifact path from `prompt`, only accepting
-    a regular path directly inside `settings.TASKS_DIR / task_id` so prompt
-    text can never redirect output outside the task folder."""
+    a regular path inside `settings.TASKS_DIR / task_id` (or its `parallel/`
+    subfolder for parallel Security holding files) so prompt text can never
+    redirect output outside the task folder."""
     if not task_id:
         return None
     match = _ARTIFACT_LINE_RE.search(prompt)
@@ -114,16 +127,17 @@ def resolve_artifact_path(prompt: str, task_id: str | None) -> Path | None:
     if not raw:
         return None
     task_dir = (settings.TASKS_DIR / task_id).resolve()
+    parallel_dir = task_dir / "parallel"
     candidate = Path(raw)
-    if candidate.is_symlink():
+    if candidate.is_symlink() or candidate.parent.is_symlink():
         return None
     try:
         resolved_parent = candidate.parent.resolve()
     except OSError:
         return None
-    if resolved_parent != task_dir:
+    if resolved_parent not in (task_dir, parallel_dir):
         return None
-    return task_dir / candidate.name
+    return resolved_parent / candidate.name
 
 
 def _compose_non_claude_prompt(phase: str, prompt: str, *, include_role_body: bool,
@@ -210,17 +224,13 @@ def finalize_captured_artifact(artifact_path: Path | None, stdout_text: str | No
             return False
         return write_artifact_atomically(artifact_path, cleaned)
 
-    if artifact_path.exists() and not artifact_path.is_symlink():
-        try:
-            if artifact_path.stat().st_size > 0:
-                return False
-        except OSError:
-            return False
     if not stdout_text:
         return False
     cleaned = strip_report_fence(stdout_text)
     if cleaned is None:
         return False
+    # Fresh frontmatter from this run's stdout always replaces any stale or
+    # partial file previously sitting at `artifact_path`.
     return write_artifact_atomically(artifact_path, cleaned)
 
 
@@ -248,7 +258,12 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
             phase, full_prompt, include_role_body=True,
             emit_report_to_stdout=(read_only and resolved_artifact is not None),
         )
-        command = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "-s", sandbox or "read-only"]
+        command = [
+            "codex", "exec", "--ephemeral", "--skip-git-repo-check",
+            "-c", "project_doc_max_bytes=0",
+            "-c", "project_doc_fallback_filenames=[]",
+            "-s", sandbox or "read-only",
+        ]
         if cwd:
             command += ["-C", cwd]
         if launch.model:
@@ -300,7 +315,8 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
         )
 
     if provider == "grok":
-        read_only = sandbox == "read-only"
+        configured_sb = getattr(launch, "sandbox", None)
+        read_only = (configured_sb == "read-only") or (configured_sb is None and phase in READ_ONLY_PHASES)
         role_file = role_definition_path(phase)
         prompt_text = _compose_non_claude_prompt(
             phase, full_prompt, include_role_body=(role_file is None),
@@ -326,7 +342,7 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
         return PreparedInvocation(
             provider="grok",
             command=command,
-            sandbox=sandbox,
+            sandbox=None,
             capture_artifact=resolved_artifact if read_only else None,
             provider_writes_artifact=False,
         )
@@ -335,10 +351,16 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
         template = getattr(launch, "custom_command", None)
         if not template:
             raise ValueError(f"provider 'custom' for phase '{phase}' requires a non-empty command list")
+        exe = template[0]
+        if not is_safe_custom_executable(exe):
+            raise ValueError(f"custom command executable must be absolute or a bare name on PATH (got {exe!r})")
+        resolved_exe = exe if Path(exe).is_absolute() else (shutil.which(exe) or exe)
+        configured_sb = getattr(launch, "sandbox", None)
+        read_only = configured_sb == "read-only"
         role_body = read_role_instructions(phase)
         combined = _compose_non_claude_prompt(
             phase, full_prompt, include_role_body=True,
-            emit_report_to_stdout=(sandbox == "read-only" and resolved_artifact is not None),
+            emit_report_to_stdout=(read_only and resolved_artifact is not None),
         )
         values = {
             "prompt": combined,
@@ -349,16 +371,16 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
             "cwd": cwd or "",
             "model": launch.model or "",
             "effort": launch.effort or "",
-            "sandbox": sandbox or "",
+            "sandbox": configured_sb or "",
             "artifact": str(resolved_artifact) if resolved_artifact else "",
             "task_dir": str(task_dir) if task_dir else "",
         }
-        command = [part.format_map(values) for part in template]
+        command = [resolved_exe, *(part.format_map(values) for part in template[1:])]
         return PreparedInvocation(
             provider="custom",
             command=command,
-            sandbox=sandbox,
-            capture_artifact=resolved_artifact if sandbox == "read-only" else None,
+            sandbox=None,
+            capture_artifact=resolved_artifact if read_only else None,
             provider_writes_artifact=False,
         )
 

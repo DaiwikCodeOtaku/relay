@@ -330,7 +330,9 @@ function stepOf(task, step) {
 }
 
 function appendReviewComment(task, filePath, lineNo, text) {
-  const entry = `- \`${filePath}:${lineNo}\`: ${text.trim()}`;
+  const safePath = String(filePath).replace(/[\r\n`]+/g, " ").trim();
+  const safeText = String(text).replace(/[\r\n]+/g, " ").trim();
+  const entry = `- \`${safePath}:${lineNo}\`: ${safeText}`;
   const noteField = document.getElementById("note");
   if (noteField) {
     noteField.value = noteField.value.trim() ? `${noteField.value.trimEnd()}\n${entry}` : entry;
@@ -515,7 +517,7 @@ export function task(task) {
         h("section", null, h("h2", null, "Facts"), facts([["Task", h("code", null, task.id)], ["Branch", task.branch && h("code", null, task.branch)], ["Commit", task.head && h("code", null, short(task.head))], ["Based on", task.base], ["Checkout", task.checkout && h("code", null, task.checkout)],
           ["Size", task.sizing && `${task.sizing.size}${task.sizing.risky ? ", risky" : ""}${task.sizing.deploy ? ", deploys" : ""}`], ["Builder rounds", rounds > 0 && String(rounds)], ["Started", when(task.created)], ["Time in roles", seconds.length > 0 && seconds.map(([phase, value]) => `${work(phase)} ${lasted(value)}`).join(", ")]])),
         task.approvals.length > 0 && h("section", null, h("h2", null, "Decisions recorded"), h("ul", { class: "plainlist" }, task.approvals.map((approval) => h("li", null, `${role(approval.phase)} to ${role(approval.next_phase)}, `, when(approval.timestamp),
-          h("span", { class: "detail" }, approval.agent_session ? `From an agent session (${approval.agent_session})` : `From ${approval.via === "dashboard" ? "the dashboard" : "a terminal"}. Who it was is not verified.`), approval.note && h("span", { class: "detail" }, `“${approval.note}”`)))))));
+          h("span", { class: "detail" }, approval.agent_session ? `From an agent session (${approval.agent_session})` : `From ${approval.via === "dashboard" ? "the dashboard" : "a terminal"}. Who it was is not verified.`), approval.note && h("span", { class: "detail" }, `“${approval.note}”`))))))));
   return rail ? h("div", { class: "workbench-shell" }, rail, body) : body;
 }
 

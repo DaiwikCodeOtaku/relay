@@ -94,6 +94,11 @@ function toggleLayout(event) {
   store.set(LAYOUT, next);
   useLayout(next);
   event.currentTarget.textContent = LAYOUTS[next];
+  const main = document.getElementById("main");
+  if (main?.querySelector("form[data-touched]")) {
+    // Keep unsent decision answers and accumulated notes intact.
+    return;
+  }
   look(true);
 }
 

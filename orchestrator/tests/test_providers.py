@@ -96,8 +96,10 @@ def test_codex_reviewer_defaults_to_read_only_with_output_file_and_stdin(isolate
     assert inv.sandbox == "read-only"
     assert inv.provider_writes_artifact is True
     assert inv.capture_artifact == (isolated_tasks / "04-reviewer.md").resolve()
-    assert inv.command[:5] == ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "-s"]
-    assert "read-only" in inv.command
+    assert inv.command[:4] == ["codex", "exec", "--ephemeral", "--skip-git-repo-check"]
+    assert "project_doc_max_bytes=0" in inv.command
+    assert "project_doc_fallback_filenames=[]" in inv.command
+    assert "-s" in inv.command and "read-only" in inv.command
     assert "-C" in inv.command and "/repo/wt" in inv.command
     assert "-m" in inv.command and "o3" in inv.command
     assert 'model_reasoning_effort="high"' in inv.command
@@ -145,7 +147,7 @@ def test_grok_security_uses_system_prompt_file_and_plan_mode(isolated_tasks):
     inv = agents.role_invocation("security", "Security", prompt, launch, cwd="/repo/wt", task_id=TASK)
 
     assert inv.provider == "grok"
-    assert inv.sandbox == "read-only"
+    assert inv.sandbox is None
     assert inv.command[0] == "grok"
     assert "--cwd" in inv.command and "/repo/wt" in inv.command
     assert "--system-prompt-file" in inv.command
@@ -317,3 +319,30 @@ def test_doctor_warns_when_configured_provider_binary_is_missing(tmp_path, monke
     assert len(findings) == 1
     assert findings[0].severity is doctor.Severity.WARN
     assert "grok" in findings[0].message
+
+
+def test_codex_review_regressions_relative_exec_parallel_path_stale_report_and_claude_sandbox(
+        isolated_tasks, tmp_path):
+    # 1. Relative custom executable (./runner) is rejected so a task branch cannot hijack its review.
+    launch = agents.launch_settings("reviewer", {"roles": {"reviewer": {"provider": "custom", "command": ["./runner"]}}})
+    assert launch.provider == "claude"
+    assert any("roles.reviewer.command" in w for w in launch.warnings)
+
+    # 2. Claude never records an unenforced sandbox.
+    claude_launch = agents.launch_settings("reviewer", {"roles": {"reviewer": {"provider": "claude", "sandbox": "read-only"}}})
+    inv_claude = agents.role_invocation("reviewer", "Reviewer", _prompt_with_artifact(isolated_tasks), claude_launch, task_id=TASK)
+    assert inv_claude.sandbox is None
+
+    # 3. Parallel Security holding path (`parallel/security-beside-step-4.md`) is accepted safely.
+    parallel_dir = isolated_tasks / "parallel"
+    parallel_dir.mkdir()
+    holding = parallel_dir / "security-beside-step-4.md"
+    resolved = providers.resolve_artifact_path(f"Write your handoff artifact to {holding}.", TASK)
+    assert resolved == holding.resolve()
+
+    # 4. Fresh stdout report overwrites any stale/partial report already sitting at destination.
+    target = isolated_tasks / "04-reviewer.md"
+    target.write_text("---\ntask_id: multi-model\nverdict: approved\n---\nStale approval.\n")
+    fresh = "---\ntask_id: multi-model\nverdict: changes_requested\n---\nReal findings.\n"
+    assert providers.finalize_captured_artifact(target, fresh, provider_writes_artifact=False) is True
+    assert "verdict: changes_requested" in target.read_text()

@@ -350,7 +350,8 @@ def _is_autocompact_pct(value) -> bool:
 
 def _is_custom_command(value) -> bool:
     return (isinstance(value, list) and len(value) > 0
-            and all(isinstance(part, str) and part.strip() != "" for part in value))
+            and all(isinstance(part, str) and part.strip() != "" for part in value)
+            and providers.is_safe_custom_executable(value[0]))
 
 
 def _own_settings(phase: str, config: dict, warnings: list[str]) -> dict:
@@ -509,7 +510,7 @@ def role_invocation(phase: str, agent_name: str, prompt: str, launch: LaunchSett
         return providers.PreparedInvocation(
             provider=providers.DEFAULT_PROVIDER,
             command=claude_command(agent_name, prompt, launch),
-            sandbox=launch.sandbox,
+            sandbox=None,
         )
     return providers.build_invocation(
         phase, agent_name, prompt + time_limit_note(launch), launch,

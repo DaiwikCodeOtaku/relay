@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 import board_view
+import providers
 import running
 import settings
 from printable import printable
@@ -110,9 +111,18 @@ def _with_note(note: str, *arguments: str) -> dict:
 def start_run(task_id: str) -> dict:
     """`relay run` on its own, so it goes on when the dashboard is closed.
     Watched for a moment: a refusal comes at once and is shown."""
-    if shutil.which("claude") is None:
-        return _answer(1, "Claude Code (`claude`) is not on this dashboard's PATH, so no role can be started. "
-                          "Install it, then start the dashboard again.")
+    try:
+        config = settings.load_config()
+    except SystemExit:
+        config = {}
+    configured = providers.configured_provider_binaries(config) or [("claude", "claude")]
+    if not any(shutil.which(binary) is not None for _, binary in configured):
+        names = ", ".join(f"`{binary}`" for _, binary in configured)
+        if configured == [("claude", "claude")]:
+            return _answer(1, "Claude Code (`claude`) is not on this dashboard's PATH, so no role can be started. "
+                              "Install it, then start the dashboard again.")
+        return _answer(1, f"None of the configured role providers ({names}) are on this dashboard's PATH, "
+                          f"so no role can be started. Install one, then start the dashboard again.")
     # The task's lock refuses a second run in any case. On a busy machine that refusal can come
     # after the watch below has ended, so a run already under way is looked for first.
     if any(process.task == task_id for process in running.alive_processes(settings.RELAY_HOME)):
