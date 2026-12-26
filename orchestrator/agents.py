@@ -858,9 +858,9 @@ def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dic
     task_dir = _hold_awake(phase, task_id, config)
     _announce_launch(phase, launch, cwd)
     _announce_launch(other_phase, other_launch, None)
-    inv = role_invocation(phase, agent_name, prompt, launch, cwd=cwd, task_id=task_id)
-    other_inv = role_invocation(other_phase, other_name, other_prompt, other_launch, cwd=cwd, task_id=task_id)
     try:
+        inv = role_invocation(phase, agent_name, prompt, launch, cwd=cwd, task_id=task_id)
+        other_inv = role_invocation(other_phase, other_name, other_prompt, other_launch, cwd=cwd, task_id=task_id)
         run, other_run = run_roles_together([
             RoleLaunch(inv.command, cwd, launch.timeout_seconds, role_env(launch),
                        stdin_text=inv.stdin_text, capture_artifact=inv.capture_artifact,
@@ -921,8 +921,8 @@ def invoke_agent(phase: str, task_id: str, prompt: str, config: dict,
             print(f"\n  Relay refused to start {phase}: {launch.blocked_reason} Nothing was started.")
             return 1
         _announce_launch(phase, launch, cwd)
-        inv = role_invocation(phase, agent_name, prompt, launch, cwd=cwd, task_id=task_id)
         try:
+            inv = role_invocation(phase, agent_name, prompt, launch, cwd=cwd, task_id=task_id)
             env = role_env(launch)
             extra: dict = {}
             if env is not None:

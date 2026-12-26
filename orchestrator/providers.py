@@ -130,11 +130,14 @@ def read_role_instructions(phase: str) -> str:
     return text
 
 
-def resolve_artifact_path(prompt: str, task_id: str | None) -> Path | None:
+def resolve_artifact_path(prompt: str, task_id: str | None, *, strict_symlink: bool = False) -> Path | None:
     """Extract the task's handoff artifact path from `prompt`, only accepting
     a regular path inside `settings.TASKS_DIR / task_id` (or its `parallel/`
     subfolder for parallel Security holding files) so prompt text can never
-    redirect output outside the task folder."""
+    redirect output outside the task folder.
+
+    When `strict_symlink` is True, a symlink at the artifact path or its parent
+    raises OSError so a caller never skips pre-launch cleanup silently."""
     if not task_id:
         return None
     match = _ARTIFACT_LINE_RE.search(prompt)
@@ -147,6 +150,8 @@ def resolve_artifact_path(prompt: str, task_id: str | None) -> Path | None:
     parallel_dir = task_dir / "parallel"
     candidate = Path(raw)
     if candidate.is_symlink() or candidate.parent.is_symlink():
+        if strict_symlink:
+            raise OSError(f"refusing symlink artifact destination: {candidate}")
         return None
     try:
         resolved_parent = candidate.parent.resolve()
@@ -257,7 +262,10 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
     """Build the command and I/O plan for `launch.provider`."""
     provider = getattr(launch, "provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER
     sandbox = effective_sandbox(phase, provider, getattr(launch, "sandbox", None))
-    resolved_artifact = artifact_path if artifact_path is not None else resolve_artifact_path(full_prompt, task_id)
+    resolved_artifact = (
+        artifact_path if artifact_path is not None
+        else resolve_artifact_path(full_prompt, task_id, strict_symlink=True)
+    )
     task_dir = (settings.TASKS_DIR / task_id) if task_id else None
 
     if provider == "claude":
@@ -270,6 +278,13 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
         return PreparedInvocation(provider="claude", command=command, sandbox=sandbox)
 
     if provider == "codex":
+        if cwd:
+            codex_dir = Path(cwd) / ".codex"
+            if codex_dir.exists() or codex_dir.is_symlink():
+                raise OSError(
+                    f"refusing to launch codex in {cwd}: branch-local .codex/ "
+                    "could inject configuration or instructions into the review"
+                )
         read_only = sandbox == "read-only"
         prompt_text = _compose_non_claude_prompt(
             phase, full_prompt, include_role_body=True,

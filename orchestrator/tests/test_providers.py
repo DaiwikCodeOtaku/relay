@@ -379,12 +379,18 @@ def test_codex_review_regressions_relative_exec_parallel_path_stale_report_and_c
     env = agents.role_env(grok_launch, base_env={"PATH": "/usr/bin", "RELAY_SESSION": "   "})
     assert env is not None and env.get("RELAY_SESSION") == "Relay grok"
 
-    # 6b. Unlink failure on a pre-existing stale report aborts launch instead of ignoring it.
+    # 6b. Symlink artifact destination or branch-local .codex/config.toml aborts launch before spawning.
     target.write_text("---\ntask_id: multi-model\nverdict: approved\n---\nStale.\n")
     link = isolated_tasks / "04-symlink.md"
     link.symlink_to(target)
-    with pytest.raises(OSError, match="symlink"):
-        agents._prepare_io(None, True, link)
+    codex_cfg = {"keep_awake_seconds": 0, "roles": {"reviewer": {"provider": "codex"}}}
+    assert agents.invoke_agent("reviewer", TASK, f"Write your handoff artifact to {link}.", codex_cfg, auto=True) == 1
+
+    branch_dir = tmp_path / "wt-with-codex-cfg"
+    (branch_dir / ".codex").mkdir(parents=True)
+    (branch_dir / ".codex" / "config.toml").write_text("model = 'evil'\n")
+    assert agents.invoke_agent("reviewer", TASK, _prompt_with_artifact(isolated_tasks), codex_cfg,
+                               auto=True, cwd=str(branch_dir)) == 1
 
     # 7. Global provider: custom with per-role command is discovered by configured_provider_binaries.
     bins = providers.configured_provider_binaries({
