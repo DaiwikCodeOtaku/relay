@@ -23,6 +23,7 @@ import audit
 import dashboard_server
 import db
 import demo
+import hub_cli
 import onboarding
 import proto
 import resume
@@ -46,7 +47,7 @@ NOTE_COMMANDS = ("override", "send-back", "note", "decide")
 
 # Commands with an argument parser of their own.
 OWN_PARSER = {"init": onboarding.run_init, "new": onboarding.run_new, "demo": demo.run_demo,
-              "dashboard": dashboard_server.run_dashboard}
+              "dashboard": dashboard_server.run_dashboard, "hub": hub_cli.run_hub}
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +117,7 @@ Commands:
   new      <task-id> --repo <alias> --goal TEXT [--start [--auto]]
                                       Write a task's brief; --start gives it a branch and starts it
   dashboard [--read-only] [--port N]  Every project and task in your browser, on this computer only
+  hub      [--banner-only] [--dash]   Optional Hub banner, fleet status, and Claude Code launcher
   start    <task-id> --repo <alias>  Start a new task in the current checkout (or --worktree PATH),
                                       which must be on a branch of its own; Relay makes no worktree
   next     <task-id>                 Parse latest artifact and advance workflow

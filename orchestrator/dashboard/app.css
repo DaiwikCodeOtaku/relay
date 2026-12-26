@@ -140,6 +140,8 @@ summary { cursor: pointer; color: var(--soft); width: fit-content; padding: 3px 
 .inline-comment input { flex: 1 1 220px; }
 .inline-comment-where { font-size: .85rem; }
 .risk-tag { display: inline-block; font-size: .7812rem; font-weight: 600; color: var(--warn); background: var(--raised); border: 1px solid var(--warn); border-radius: 3px; padding: 0 6px; }
+.hung-tag { display: inline-block; font-size: .7812rem; font-weight: 600; color: var(--bad); background: var(--raised); border: 1px solid var(--bad); border-radius: 3px; padding: 0 6px; }
+.live-log { max-height: 360px; overflow: auto; font-size: .8125rem; line-height: 1.45; }
 .provider-pill { display: inline-block; font: 500 .7812rem/1.6 var(--mono); padding: 0 6px; border-radius: 3px; background: var(--raised); border: 1px solid var(--line); color: var(--soft); }
 
 /* optional 3-pane workbench layout */

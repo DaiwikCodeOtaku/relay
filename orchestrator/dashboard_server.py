@@ -208,6 +208,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_document(*self.server.overview.get(), extra={"read_only": self.server.read_only})
         elif path == "/api/activity":
             self._send_document(*read(dashboard_view.activity))
+        elif path == "/api/worktrees":
+            self._send_document(*read(lambda: dashboard_view.worktrees(config)))
         elif path == "/api/health":
             self._send_document(*read(dashboard_view.health))
         elif path == "/api/settings":
@@ -225,6 +227,8 @@ class Handler(BaseHTTPRequestHandler):
             if parts[1:] == ["changes"]:
                 named = urllib.parse.parse_qs(query).get("file")
                 return dashboard_view.changes(task_id, config, named[0] if named else None)
+            if parts[1:] == ["live"]:
+                return dashboard_view.live(task_id, config)
             if len(parts) == 3 and parts[1] == "reports":
                 return dashboard_view.report(task_id, urllib.parse.unquote(parts[2]), config)
             raise BadRequest("there is nothing at this address")

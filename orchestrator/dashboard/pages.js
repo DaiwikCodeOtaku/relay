@@ -54,7 +54,8 @@ function row(task) {
     h("span", { class: "what" }, h("b", null, task.title || task.id), says && h("span", { class: "says" }, says), h("span", { class: "where" }, task.project)),
     track(task.track, task.state),
     h("span", { class: "project" }, task.project),
-    h("span", { class: `state ${task.state}` }, icon(task.state), STATE[task.state]),
+    h("span", { class: `state ${task.state}` }, icon(task.state), STATE[task.state],
+      task.hung && [" ", h("span", { class: "hung-tag" }, "Possibly hung")]),
     h("span", { class: "time" }, task.state === "needs_you" ? ["waiting ", since(task.updated)] : when(task.updated)));
 }
 
@@ -494,6 +495,32 @@ function facts(list) {
   return h("dl", { class: "facts" }, list.filter(([, value]) => value).map(([name, value]) => h("div", null, h("dt", null, name), h("dd", null, value))));
 }
 
+function liveOutputOf(task) {
+  const id = `${task.id}/live`;
+  if (task.state === "running") opened.add(id);
+  const label = task.hung
+    ? `Live output (possibly hung, quiet ${lasted(task.idle_seconds || 0)})`
+    : task.state === "running" ? "Live output (running)" : "Latest run log";
+  return unfold(id, label, async () => {
+    const info = await ask(`/api/tasks/${encodeURIComponent(task.id)}/live`);
+    const parts = [];
+    if (info.hung) {
+      parts.push(h("p", { class: "alert", role: "alert" },
+        `No new output for ${lasted(info.idle_seconds || 0)} (threshold ${info.stale_minutes} min). You can stop this role above and hand the step out again.`));
+    } else if (info.running) {
+      parts.push(h("p", { class: "quiet" },
+        `Running (pid ${info.pid})${info.elapsed_seconds != null ? `, elapsed ${lasted(info.elapsed_seconds)}` : ""}${info.idle_seconds != null ? `, quiet ${lasted(info.idle_seconds)}` : ""}.`));
+    }
+    if (info.log_tail) {
+      if (info.truncated) parts.push(h("p", { class: "quiet" }, `Showing the last 32 KB of ${info.log_name || "the log"}.`));
+      parts.push(h("pre", { class: "live-log", tabindex: 0 }, info.log_tail));
+    } else {
+      parts.push(h("p", { class: "quiet" }, info.running ? "Waiting for output from the running role." : "No live run log is recorded for this task."));
+    }
+    return parts;
+  });
+}
+
 export function task(task) {
   const rounds = task.builder_steps.total, seconds = Object.entries(task.phase_seconds).filter(([, value]) => value >= 1);
   const again = task.findings.filter((finding) => finding.steps.length > 1);
@@ -501,6 +528,7 @@ export function task(task) {
   const body = h("div", { class: "page task" },
     h("div", { class: "title" }, h("p", { class: "crumb" }, h("a", { href: "#/" }, "Tasks"), " / ", task.project), h("h1", null, task.title || task.id),
       h("p", { class: "meta" }, h("span", { class: `state ${task.state}` }, icon(task.state), STATE[task.state]),
+        task.hung && h("span", { class: "hung-tag" }, `Possibly hung (${lasted(task.idle_seconds || 0)} quiet)`),
         task.running_since && h("span", null, `${role(task.phase)} at work for ${since(task.running_since)}`), h("span", null, "Changed ", when(task.updated))),
       track(task.steps.map((step) => [step.phase, step.open ? "open" : step.run?.outcome === "failed" || ["changes_requested", "fail", "findings", "blocked", "not-ready", "deploy-failed", "rolled-back"].includes(step.verdict) ? "bad" : "ok"]), task.state, true)),
     newsOf(task),
@@ -508,6 +536,7 @@ export function task(task) {
       h("div", null, task.gate && decision(task),
         task.problem && h("section", { class: "problem" }, h("h2", null, task.problem.text), h("p", null, command(task.problem.fix), " ", task.problem.why, ".")),
         controls(task),
+        (task.state === "running" || layoutNow() === "workbench") && h("section", null, h("h2", null, "Live output"), liveOutputOf(task)),
         h("section", null, h("h2", null, "What happened"), task.steps.length ? h("ol", { class: "steps" }, task.steps.map((step) => stepOf(task, step)).reverse()) : h("p", { class: "quiet" }, "No step has run.")),
         again.length > 0 && h("section", null, h("h2", null, "Raised more than once"), findingsList(again.map((finding) => ({ ...finding, after: `steps ${finding.steps.join(", ")}${finding.standing ? "" : ", not in the latest report"}` })))),
         task.follow_ups.length > 0 && h("section", null, h("h2", null, "Accepted and left for later"), h("ul", { class: "listed" }, task.follow_ups.map((item) => h("li", null, item.text)))),
@@ -589,6 +618,40 @@ export function newTask({ projects, project }) {
       if (answer.ok) { location.hash = `#/task/${encodeURIComponent(answer.task)}`; }
       return answer;
     }));
+}
+
+export function worktrees(data) {
+  const repos = data.repos || [];
+  const ext = data.external_sessions || { enabled: false, sessions: [] };
+  return h("div", { class: "page" },
+    h("h1", null, "Worktrees"),
+    h("p", { class: "lead" }, "Every git worktree across your registered projects, linked to its Relay task when one exists. Read-only: cleanup commands are shown for you to run in a terminal."),
+    data.problem && h("p", { class: "alert" }, data.problem),
+    !repos.length && h("p", { class: "none" }, "No registered projects yet. ", h("a", { href: "#/projects" }, "Add a project")),
+    repos.map((repo) => h("section", { class: "group" },
+      h("h2", null, repo.alias, h("span", null, String((repo.worktrees || []).length))),
+      repo.problem
+        ? h("p", { class: "quiet" }, `${repo.path}: ${repo.problem}`)
+        : h("div", { class: "scroll", tabindex: 0 }, h("table", { class: "wide projects" },
+          h("thead", null, h("tr", null, ["Branch", "Folder", "Status", "Task", "Cleanup"].map((col) => h("th", { scope: "col" }, col)))),
+          h("tbody", null, repo.worktrees.map((wt) => h("tr", null,
+            h("td", null, h("code", null, wt.branch), wt.head && h("span", { class: "detail" }, wt.head), wt.is_main && h("span", { class: "detail" }, "main checkout")),
+            h("td", { "data-name": "Folder" }, h("code", null, wt.path)),
+            h("td", { "data-name": "Status" }, !wt.exists ? "missing folder" : wt.dirty === 0 ? "clean" : wt.dirty > 0 ? `${count(wt.dirty, "change")} uncommitted` : "bare"),
+            h("td", { "data-name": "Task" }, wt.task ? [h("a", { href: `#/task/${encodeURIComponent(wt.task.id)}` }, wt.task.id), h("span", { class: "detail" }, wt.task.status)] : "ad-hoc"),
+            h("td", { "data-name": "Cleanup" }, wt.cleanup ? command(wt.cleanup) : h("span", { class: "quiet" }, wt.is_main ? "keep" : wt.dirty > 0 ? "dirty" : "in use"))))))))),
+    ext.enabled && h("section", { class: "group" },
+      h("h2", null, "External Claude sessions", h("span", null, String((ext.sessions || []).length))),
+      !(ext.sessions || []).length
+        ? h("p", { class: "quiet" }, "No recent external Claude Code sessions found in the last 24 hours.")
+        : h("div", { class: "scroll", tabindex: 0 }, h("table", { class: "wide projects" },
+          h("thead", null, h("tr", null, ["Session", "Folder", "State", "Updated", "Last note"].map((col) => h("th", { scope: "col" }, col)))),
+          h("tbody", null, ext.sessions.map((s) => h("tr", null,
+            h("td", null, h("b", null, s.tab)),
+            h("td", { "data-name": "Folder" }, s.folder ? h("code", null, s.folder) : ""),
+            h("td", { "data-name": "State" }, s.waiting ? "Waiting on you" : s.busy ? "Active" : "Idle"),
+            h("td", { "data-name": "Updated" }, `${s.minutes}m ago`),
+            h("td", { "data-name": "Last note" }, s.status || ""))))))));
 }
 
 // ---------------------------------------------------------------------------

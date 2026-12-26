@@ -104,7 +104,7 @@ function toggleLayout(event) {
 
 // --- the frame ----------------------------------------------------------------
 
-const NAV = [["#/", "Tasks"], ["#/needs-you", "Needs you"], ["#/projects", "Projects"], ["#/activity", "Activity"], ["#/system", "System"]];
+const NAV = [["#/", "Tasks"], ["#/needs-you", "Needs you"], ["#/projects", "Projects"], ["#/worktrees", "Worktrees"], ["#/activity", "Activity"], ["#/system", "System"]];
 
 function drawTop() {
   const waiting = overview ? overview.tasks.filter((task) => task.state === "needs_you").length : 0;
@@ -142,6 +142,7 @@ function pageFor(hash) {
   if (path[0] === "task" && path[1]) return { load: () => ask(`/api/tasks/${encodeURIComponent(path[1])}`), draw: pages.task };
   if (path[0] === "needs-you") return { load: async () => overview, draw: pages.needsYou };
   if (path[0] === "projects") return { load: async () => overview, draw: pages.projects };
+  if (path[0] === "worktrees") return { load: () => ask("/api/worktrees"), draw: pages.worktrees };
   if (path[0] === "activity") return { load: () => ask("/api/activity"), draw: pages.activity };
   if (path[0] === "system") {
     return { load: async () => ({ health: await ask("/api/health"), settings: await ask("/api/settings") }), draw: pages.system, still: true };

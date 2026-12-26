@@ -182,6 +182,8 @@ def build_version(source: Path, folder: Path, version_id: str) -> list[str]:
     _copy_all(_regular_files(source / "hooks", "*.sh"), folder / "hooks", 0o755)
     _copy_all(_regular_files(source / "templates", "*.md")
               + _regular_files(source / "templates", "*.yaml"), folder / "templates")
+    if (source / "commands").is_dir():
+        _copy_all(_regular_files(source / "commands", "*.md"), folder / "commands")
     _copy_all(_regular_files(source / "orchestrator" / "dashboard", "*"), orchestrator / "dashboard")
     copy_wrapper(source, folder)
     return write_role_files(folder, version_id, role_files)

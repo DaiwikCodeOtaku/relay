@@ -4,9 +4,9 @@ Relay is one Python package with one dependency (PyYAML), a SQLite file, and a f
 
 ```mermaid
 flowchart LR
-    you([You]) --> cli[relay CLI]
-    you -. optional UI .-> page["Dashboard (Inbox or Workbench)"]
-    page -->|reads| api[Read API]
+    you([You]) --> cli[relay CLI / hub]
+    you -. optional UI .-> page["Dashboard (Inbox or 3-pane Workbench)"]
+    page -->|reads| api[Read API + Live Tail + Worktrees]
     page -->|runs| cli
     cli --> route[Routing table]
     cli --> ledger[(SQLite Ledger)]

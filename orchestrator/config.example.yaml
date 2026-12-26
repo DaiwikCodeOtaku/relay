@@ -32,6 +32,15 @@ test_timeout_seconds: 1800
 # it off. A closed lid still sleeps the machine whatever this says.
 keep_awake_seconds: 7200
 
+# Minutes of silence from a running role's log before the dashboard flags it as
+# possibly hung (with a 1-click Stop button).
+# stale_output_minutes: 10
+
+# Opt-in: list recent ad-hoc Claude Code sessions alongside registered git
+# worktrees on the dashboard's Worktrees page. Off by default and always off
+# in `relay demo`.
+# show_external_sessions: false
+
 # If true, orchestrator invokes `claude --agent <name> --print` automatically.
 # If false (default), it prints the command for you to run manually.
 auto_invoke: false

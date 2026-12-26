@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- **Multi-model role adapters (`orchestrator/providers.py`).** Assign any role in `~/Projects/.relay/config.yaml` to `claude` (default), `codex` (sandboxed `-s read-only -o <artifact>` on review/security/arbiter/plan roles, `--ignore-user-config --ignore-rules`, branch-scoped `.codex/` guard), `agy`, `grok`, or a `custom` argv template (resolved strictly against absolute `PATH` entries). Every step records its `provider`, `model`, and enforced `sandbox` in SQLite v2 events (including adopted parallel Security runs), and non-Claude providers always receive `RELAY_SESSION` so agent-launched commands are never recorded as owner sign-offs.
+- **Optional 3-pane Workbench layout (`View: Workbench` / `View: Inbox`).** Relay stays CLI-first and the web dashboard remains completely optional. Inside `relay dashboard`, toggle **View: Workbench** in the top bar for a 3-pane cockpit (filterable left task rail, center workspace with sticky decision bar, right "Known so far" truth panel), or stay in the classic Inbox view.
+- **Inline diff line comments and trusted risk badges.** Changed files in the dashboard show parsed line numbers, risk category tags from the trusted base branch's `risk_paths` + Relay defaults, and clickable `+` line-comment composers that append formatted notes straight into your decision or owner note with reversible filename escaping.
+- **Live run output tail and hung-process watchdog (`GET /api/tasks/<id>/live`).** Running tasks show their live log tail, elapsed/idle time, and a `Possibly hung` warning badge when silent past `stale_output_minutes` (default 10), paired with the Stop control.
+- **Worktrees view and opt-in external sessions (`GET /api/worktrees`, `#/worktrees`).** Lists every git worktree across registered repos (branch, dirty count, linked Relay task, copyable safe cleanup command for clean closed worktrees). Optionally shows recent local Claude Code sessions when `show_external_sessions: true` (off by default and always off in `relay demo`).
+- **Optional Hub launcher and setup wizard (`relay hub`, `commands/relay-setup.md`).** `relay hub --banner-only` prints the Relay banner, detected CLI fleet, and task counts; `relay hub --install-setup` installs the optional `/relay-setup` interactive multi-choice wizard into `~/.claude/commands/`.
+
+### Fixed
+
+- `db.report_text()` and `parallel_gates.prepare_holding_file()` now refuse symlinks on report and holding paths so stale approvals or links cannot redirect reads or unlinks.
+- `dashboard_actions.start_run()` now checks configured provider binaries rather than hardcoding `claude` on `PATH`.
+
 ## 0.3.0
 
 ### Added

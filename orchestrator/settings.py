@@ -108,6 +108,8 @@ DEFAULT_CONFIG = {
     "persistence_backend": "files",
     "test_timeout_seconds": evidence.DEFAULT_TIMEOUT_SECONDS,  # Relay's own test runs
     "keep_awake_seconds": awake.DEFAULT_SECONDS,  # hold the Mac awake per phase; 0 = never
+    "stale_output_minutes": 10,  # dashboard warns if a running role produces no output for this many minutes
+    "show_external_sessions": False,  # opt-in: show local ad-hoc Claude Code sessions on the Worktrees page
     "human_gates": {
         "after_designer": True,
         "after_architect": True,

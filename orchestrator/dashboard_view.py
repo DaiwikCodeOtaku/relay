@@ -35,6 +35,7 @@ import doctor
 import evidence
 import gate_card
 import install_layout
+import live_stream
 import markdown_blocks
 import providers
 import read_api
@@ -44,6 +45,7 @@ import risk_hint
 import run_state
 import running
 import settings
+import worktrees_view
 from printable import printable
 from routing import GATE_APPROVAL_OUTDATED, GATE_RETRY_LIMIT
 from read_api import GATE_CLOSED, GATE_READY, GATE_WAITING_ON_OWNER
@@ -171,16 +173,18 @@ def _latest(updated: str, end: dict | None) -> str:
     return max(str(updated), str(end["at"])) if end else updated
 
 
-def _row(task: dict, live: dict, ended: dict, checkouts: dict) -> dict:
+def _row(task: dict, live: dict, ended: dict, checkouts: dict, config: dict | None = None) -> dict:
     task_id, latest = task["task_id"], task["latest_step"] or {}
     checkout = checkouts.get(task_id)
     state, problem = _state(task, live, ended, bool(checkout) and not Path(checkout).is_dir())
     process = live.get(task_id)
+    hung, idle_seconds = live_stream.hung_info(task_id, process, config) if state == RUNNING else (False, None)
     return {"id": task_id, "title": brief_of(task_id)["title"], "project": task["repo"], "state": state,
             "line": board_view.row_line(task, datetime.now()) if state in (NEEDS_YOU, DONE, ABANDONED) else None,
             "phase": latest.get("phase") or task["current_phase"], "step": latest.get("step"),
             "verdict": latest.get("verdict"), "started": latest.get("started"),
             "running_since": process.started_at if process else None,
+            "hung": hung, "idle_seconds": idle_seconds,
             "created": task["created"], "updated": _latest(task["updated"], ended.get((task_id, latest.get("step")))),
             "gate_kind": task["gate_kind"],
             "problem": problem}
@@ -189,7 +193,7 @@ def _row(task: dict, live: dict, ended: dict, checkouts: dict) -> dict:
 def overview(config: dict) -> dict:
     """Every project and every task, each task with its one state."""
     live, ended, checkouts = _live(), read_api.ended_roles(config), open_checkouts()
-    rows = [_row(task, live, ended, checkouts) for task in read_api.list_payload(config)["tasks"]]
+    rows = [_row(task, live, ended, checkouts, config) for task in read_api.list_payload(config)["tasks"]]
     tracks = _tracks()
     for row in rows:
         row["track"] = tracks.get(row["id"], [])
@@ -317,9 +321,11 @@ def task(task_id: str, config: dict) -> dict:
             step["at"] = latest["started"]
     gate = _gate(status, reports)
     process = _live().get(task_id)
+    hung, idle_seconds = live_stream.hung_info(task_id, process, config) if state == RUNNING else (False, None)
     return {"id": task_id, "title": brief_of(task_id)["title"], "project": summary["repo"], "state": state,
             "problem": problem, "phase": (latest or {}).get("phase") or summary["current_phase"],
             "running_since": process.started_at if process else None,
+            "hung": hung, "idle_seconds": idle_seconds,
             "created": summary["created"], "updated": _latest(
                 summary["updated"], ended.get((task_id, (status["latest_step"] or {}).get("step")))), "branch": summary["branch"],
             "base": summary["base"], "checkout": _home_as_tilde(checkout) if checkout else None,
@@ -715,6 +721,20 @@ def changes(task_id: str, config: dict, path: str | None = None) -> dict:
 # ---------------------------------------------------------------------------
 # Health and settings
 # ---------------------------------------------------------------------------
+
+def live(task_id: str, config: dict) -> dict:
+    """Live process snapshot, hung-process status, and log tail for `task_id`."""
+    read_api.status_payload(task_id, config)
+    return live_stream.live_status(task_id, config, process=_live().get(task_id))
+
+
+def worktrees(config: dict) -> dict:
+    """Registered repo worktrees and (if opted in) external sessions."""
+    return {
+        **worktrees_view.worktrees(),
+        "external_sessions": worktrees_view.external_sessions(config),
+    }
+
 
 def health() -> dict:
     """The doctor's findings, from the same checks `relay doctor` runs."""

@@ -115,8 +115,9 @@ def filled(tmp_path_factory):
         yield dashboard
 
 
-PAGES = {"tasks": "/", "needs-you": "/needs-you", "projects": "/projects", "activity": "/activity", "system": "/system",
-         "new": "/new", "design-gate": f"/task/{DESIGN}", "finished": f"/task/{FIX}", "long": f"/task/{LONG}"}
+PAGES = {"tasks": "/", "needs-you": "/needs-you", "projects": "/projects", "worktrees": "/worktrees",
+         "activity": "/activity", "system": "/system", "new": "/new",
+         "design-gate": f"/task/{DESIGN}", "finished": f"/task/{FIX}", "long": f"/task/{LONG}"}
 
 
 @pytest.mark.parametrize("width, height, theme", [(1440, 900, "light"), (1440, 900, "dark"), (820, 1180, "light"), (360, 740, "dark")])

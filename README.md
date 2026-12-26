@@ -57,7 +57,10 @@ relay new cap-title-length --repo my-project --size fix --risky no \
 relay dashboard
 ```
 
-`relay new` writes the brief, makes a branch in a checkout of its own beside your work, and starts the first role. `relay run cap-title-length` then goes on, role after role, until the task is finished or needs you. The web dashboard (`relay dashboard`) is completely optional: use the CLI alone, the default lightweight Inbox view, or toggle **View: Workbench** in the top bar for a 3-pane cockpit with an always-on task rail, inline diff line comments, and a sticky decision bar.
+`relay new` writes the brief, makes a branch in a checkout of its own beside your work, and starts the first role. `relay run cap-title-length` then goes on, role after role, until the task is finished or needs you. Every UI surface is optional:
+- **CLI only:** run `relay waiting`, `relay card <task>`, and `relay decide` in any terminal without ever opening a browser.
+- **Web dashboard (`relay dashboard`):** opens on `127.0.0.1` with a 1-click toggle between the lightweight **Inbox** view and a 3-pane **Workbench** cockpit (filterable task rail, inline diff line comments, trusted risk badges, live output tail + hung-process badge, sticky decision bar, and a **Worktrees** overview).
+- **Optional Hub launcher (`relay hub`):** prints the Relay banner, detected provider fleet, and task counts (`relay hub --banner-only`), or installs the optional `/relay-setup` interactive setup wizard for Claude Code (`relay hub --install-setup`).
 
 When it is done the work is on a branch in your repository. Relay does not push it, merge it or deploy it.
 
