@@ -41,7 +41,13 @@ auto_invoke: false
 # into, with that session's own settings. A repo's .relay/profile.yaml
 # cannot set any of it, so a task's branch cannot change how its roles run.
 
-# Model for every role (null = Claude's own default).
+# Default CLI provider for every role under --auto:
+#   claude (default), codex, agy, grok, or custom.
+# Non-Claude review/planning roles default to sandbox: read-only; Builder and
+# Tester default to sandbox: workspace-write.
+# provider: claude
+
+# Model for every role (null = the provider's own default).
 model: null
 
 # Effort for every role: low, medium, high, xhigh or max (null = Claude's
@@ -72,10 +78,20 @@ agent_timeout_seconds: 7200
 # the next one down (the global value, then the default) is used instead.
 # roles:
 #   builder:
+#     provider: claude
 #     model: opus
 #     effort: max
 #     timeout_seconds: 10800
 #     permission_mode: bypassPermissions
+#   reviewer:
+#     provider: codex       # or: claude, agy, grok, custom
+#     sandbox: read-only
+#   security:
+#     provider: grok
+#     sandbox: read-only
+#   arbiter:
+#     provider: agy
+#     sandbox: read-only
 
 # Human approval gates. Set one to false to go on without stopping there.
 # after_designer (approve the brief) is on unless set to false here.

@@ -1521,12 +1521,21 @@ def record_step_resumed(conn: sqlite3.Connection, task_id: str, *, phase: str, s
 
 
 def record_role_ended(conn: sqlite3.Connection, task_id: str, *, phase: str, step: int,
-                      exit_code: int, ran_seconds: int, stopped: bool = False) -> None:
+                      exit_code: int, ran_seconds: int, stopped: bool = False,
+                      provider: str | None = None, model: str | None = None,
+                      sandbox: str | None = None) -> None:
     """Record that a role Relay started has ended, so a step left without a
     report is known to be stopped and not still at work. `stopped` when
-    `relay stop` ended it; how long it ran is then not known."""
-    details = {"exit_code": exit_code, "stopped": True} if stopped else {
+    `relay stop` ended it; how long it ran is then not known. When given,
+    `provider`, `model` and `sandbox` record which runner executed the step."""
+    details: dict = {"exit_code": exit_code, "stopped": True} if stopped else {
         "exit_code": exit_code, "ran_seconds": ran_seconds}
+    if provider:
+        details["provider"] = provider
+    if model:
+        details["model"] = model
+    if sandbox:
+        details["sandbox"] = sandbox
     with transaction(conn):
         conn.execute(
             "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",

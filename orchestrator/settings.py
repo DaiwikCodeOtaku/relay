@@ -91,6 +91,7 @@ DEFAULT_CONFIG = {
     #   "security_only" -> only security findings; reviewer/tester warnings advance unless gated in human_gates
     "arbiter_on_warnings": "all",
     "auto_invoke": False,
+    "provider": "claude",  # default role runner: claude, codex, agy, grok, or custom
     "model": None,  # use default
     "effort": None,  # use Claude's own default
     # Context percentage (1-100) passed to Claude Code via CLAUDE_AUTOCOMPACT_PCT_OVERRIDE.

@@ -10,6 +10,7 @@ every process it started.
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ import arbiter
 import awake
 import base_trust
 import db
+import providers
 import report_reader
 import practices
 import role_context
@@ -77,7 +79,10 @@ FULL_HISTORY_PHASES: frozenset = frozenset({"arbiter"})
 STOP_GRACE_SECONDS = 10
 
 # The settings a role may have under `roles:` in Relay's config.
-ROLE_SETTING_KEYS = ("model", "effort", "timeout_seconds", "permission_mode", "autocompact_pct")
+ROLE_SETTING_KEYS = (
+    "provider", "sandbox", "command",
+    "model", "effort", "timeout_seconds", "permission_mode", "autocompact_pct",
+)
 
 # What reading a task's events raises when one payload is not the JSON
 # object expected; only a hand-edited ledger holds such a row.
@@ -326,6 +331,12 @@ class LaunchSettings:
     timeout_source: str = ""
     # Optional context percentage (1-100) passed via CLAUDE_AUTOCOMPACT_PCT_OVERRIDE.
     autocompact_pct: int | None = None
+    # CLI provider that executes this role: claude (default), codex, agy, grok, custom.
+    provider: str = providers.DEFAULT_PROVIDER
+    # Sandbox mode for the provider (read-only, workspace-write, danger-full-access).
+    sandbox: str | None = None
+    # Argv template list when provider == "custom".
+    custom_command: tuple[str, ...] | None = None
 
 
 def _is_whole_seconds(value) -> bool:
@@ -335,6 +346,11 @@ def _is_whole_seconds(value) -> bool:
 
 def _is_autocompact_pct(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100
+
+
+def _is_custom_command(value) -> bool:
+    return (isinstance(value, list) and len(value) > 0
+            and all(isinstance(part, str) and part.strip() != "" for part in value))
 
 
 def _own_settings(phase: str, config: dict, warnings: list[str]) -> dict:
@@ -423,8 +439,31 @@ def launch_settings(phase: str, config: dict) -> LaunchSettings:
          ("autocompact_pct", config.get("autocompact_pct"))],
         _is_autocompact_pct, "a whole percentage from 1 to 100",
         None, warnings)
+    provider = _first_valid(
+        [(f"roles.{phase}.provider", own.get("provider")),
+         ("provider", config.get("provider"))],
+        lambda value: value in providers.PROVIDERS, f"one of {', '.join(providers.PROVIDERS)}",
+        providers.DEFAULT_PROVIDER, warnings)
+    sandbox = _first_valid(
+        [(f"roles.{phase}.sandbox", own.get("sandbox")),
+         ("sandbox", config.get("sandbox"))],
+        lambda value: value in providers.SANDBOX_MODES,
+        f"one of {', '.join(providers.SANDBOX_MODES)}",
+        None, warnings)
+    raw_command = _first_valid(
+        [(f"roles.{phase}.command", own.get("command")),
+         ("command", config.get("command"))],
+        _is_custom_command, "a non-empty list of command strings",
+        None, warnings)
+    custom_command = tuple(raw_command) if raw_command is not None else None
+    if provider == "custom" and custom_command is None:
+        warnings.append(
+            f"Warning: roles.{phase}.provider is 'custom' without a valid command list; "
+            f"using {providers.DEFAULT_PROVIDER}.")
+        provider = providers.DEFAULT_PROVIDER
     return LaunchSettings(model, effort, permission_mode, timeout_seconds, tuple(warnings),
-                          _timeout_source(phase, own, config), autocompact_pct)
+                          _timeout_source(phase, own, config), autocompact_pct,
+                          provider, sandbox, custom_command)
 
 
 def role_env(launch: LaunchSettings, base_env: dict[str, str] | None = None) -> dict[str, str] | None:
@@ -463,6 +502,21 @@ def claude_command(agent_name: str, prompt: str, launch: LaunchSettings) -> list
     return command + ["--permission-mode", launch.permission_mode]
 
 
+def role_invocation(phase: str, agent_name: str, prompt: str, launch: LaunchSettings, *,
+                    cwd: str | None = None, task_id: str | None = None) -> providers.PreparedInvocation:
+    """Build the provider command and I/O plan for `phase` under --auto."""
+    if launch.provider == providers.DEFAULT_PROVIDER:
+        return providers.PreparedInvocation(
+            provider=providers.DEFAULT_PROVIDER,
+            command=claude_command(agent_name, prompt, launch),
+            sandbox=launch.sandbox,
+        )
+    return providers.build_invocation(
+        phase, agent_name, prompt + time_limit_note(launch), launch,
+        cwd=cwd, task_id=task_id,
+    )
+
+
 def _minutes_or_seconds(seconds: int, minute_word: str, second_word: str) -> str:
     """`120 min` or `90 s` (or the words given for each): minutes when the
     limit is a whole number of them."""
@@ -481,8 +535,14 @@ def limit_in_words(seconds) -> str:
 
 def _launch_line(phase: str, launch: LaunchSettings) -> str:
     compact = f", compact at {launch.autocompact_pct}%" if launch.autocompact_pct is not None else ""
-    return (f"Invoking @{phase} automatically (model: {launch.model or 'default'}, "
-            f"effort: {launch.effort or 'default'}, permission: {launch.permission_mode}, "
+    if launch.provider == providers.DEFAULT_PROVIDER and launch.sandbox is None:
+        return (f"Invoking @{phase} automatically (model: {launch.model or 'default'}, "
+                f"effort: {launch.effort or 'default'}, permission: {launch.permission_mode}, "
+                f"limit {_minutes_or_seconds(launch.timeout_seconds, ' min', ' s')}{compact})...")
+    eff_sandbox = providers.effective_sandbox(phase, launch.provider, launch.sandbox)
+    sandbox_part = f", sandbox: {eff_sandbox}" if eff_sandbox else ""
+    return (f"Invoking @{phase} automatically (provider: {launch.provider}{sandbox_part}, "
+            f"model: {launch.model or 'default'}, effort: {launch.effort or 'default'}, "
             f"limit {_minutes_or_seconds(launch.timeout_seconds, ' min', ' s')}{compact})...")
 
 
@@ -527,8 +587,48 @@ def _stop_group_whatever_comes(role: subprocess.Popen) -> None:
     _stop_group(role)
 
 
+def _prepare_io(stdin_text: str | None, capture_stdout: bool):
+    """Open anonymous temp files for stdin/stdout when needed so subprocess
+    I/O never deadlocks on OS pipe buffers and leaves nothing behind on disk."""
+    stdin_file = None
+    stdout_file = None
+    if stdin_text is not None:
+        stdin_file = tempfile.TemporaryFile(mode="w+b")
+        stdin_file.write(stdin_text.encode("utf-8"))
+        stdin_file.seek(0)
+    if capture_stdout:
+        stdout_file = tempfile.TemporaryFile(mode="w+b")
+    return stdin_file, stdout_file
+
+
+def _finish_io(stdin_file, stdout_file, returncode: int | None,
+               capture_artifact: Path | None, provider_writes_artifact: bool) -> None:
+    """Replay captured stdout to the terminal, write/normalize any captured
+    artifact on exit 0, and close temp files."""
+    captured_text: str | None = None
+    try:
+        if stdout_file is not None:
+            stdout_file.seek(0)
+            captured_text = stdout_file.read().decode("utf-8", errors="replace")
+            if captured_text:
+                sys.stdout.write(captured_text)
+                sys.stdout.flush()
+        if returncode == 0 and capture_artifact is not None:
+            providers.finalize_captured_artifact(
+                capture_artifact, captured_text,
+                provider_writes_artifact=provider_writes_artifact,
+            )
+    finally:
+        if stdin_file is not None:
+            stdin_file.close()
+        if stdout_file is not None:
+            stdout_file.close()
+
+
 def run_role(command: list[str], cwd: str | None, timeout_seconds: int, *,
-             env: dict[str, str] | None = None) -> RoleRun:
+             env: dict[str, str] | None = None, stdin_text: str | None = None,
+             capture_artifact: Path | None = None,
+             provider_writes_artifact: bool = False) -> RoleRun:
     """Run a role's command in a process group of its own and wait up to
     `timeout_seconds` for it. Past that, or on an interrupt (Ctrl-C now
     reaches Relay, not the role), the whole group is stopped. So it is
@@ -537,19 +637,30 @@ def run_role(command: list[str], cwd: str | None, timeout_seconds: int, *,
     have without a role running."""
     started = time.monotonic()
     ending_signal = None
-    with stop_signals.raised():
-        role = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
-        try:
-            returncode = role.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            _stop_group_whatever_comes(role)
-            return RoleRun(None, True, int(time.monotonic() - started))
-        except stop_signals.RelayStopped as stopped:
-            _stop_group_whatever_comes(role)
-            ending_signal = stopped.signal_number
-        except BaseException:
-            _stop_group_whatever_comes(role)
-            raise
+    capture_stdout = capture_artifact is not None and not provider_writes_artifact
+    stdin_file, stdout_file = _prepare_io(stdin_text, capture_stdout)
+    popen_kwargs: dict = {"cwd": cwd, "env": env, "start_new_session": True}
+    if stdin_file is not None:
+        popen_kwargs["stdin"] = stdin_file
+    if stdout_file is not None:
+        popen_kwargs["stdout"] = stdout_file
+    returncode = None
+    try:
+        with stop_signals.raised():
+            role = subprocess.Popen(command, **popen_kwargs)
+            try:
+                returncode = role.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                _stop_group_whatever_comes(role)
+                return RoleRun(None, True, int(time.monotonic() - started))
+            except stop_signals.RelayStopped as stopped:
+                _stop_group_whatever_comes(role)
+                ending_signal = stopped.signal_number
+            except BaseException:
+                _stop_group_whatever_comes(role)
+                raise
+    finally:
+        _finish_io(stdin_file, stdout_file, returncode, capture_artifact, provider_writes_artifact)
     if ending_signal is not None:
         os.kill(os.getpid(), ending_signal)  # with Relay's own handler back in place
         raise stop_signals.RelayStopped(ending_signal)  # reached only when that handler returns
@@ -562,11 +673,14 @@ POLL_SECONDS = 0.2
 
 @dataclass(frozen=True)
 class RoleLaunch:
-    """One role to run beside another: its command, folder, time limit, and optional env."""
+    """One role to run beside another: its command, folder, time limit, and optional env/IO."""
     command: list[str]
     cwd: str | None
     timeout_seconds: int
     env: dict[str, str] | None = None
+    stdin_text: str | None = None
+    capture_artifact: Path | None = None
+    provider_writes_artifact: bool = False
 
 
 def _stop_groups_whatever_comes(roles: list[subprocess.Popen]) -> None:
@@ -598,29 +712,42 @@ def run_roles_together(launches: list[RoleLaunch]) -> list[RoleRun]:
     ending_signal = None
     roles: list[subprocess.Popen] = []
     runs: list[RoleRun | None] = [None] * len(launches)
-    with stop_signals.raised():
-        try:
-            for launch in launches:
-                roles.append(subprocess.Popen(launch.command, cwd=launch.cwd,
-                                              env=launch.env, start_new_session=True))
-            while any(run is None for run in runs):
-                for index, role in enumerate(roles):
-                    if runs[index] is not None:
-                        continue
-                    returncode = role.poll()
-                    if returncode is not None:
-                        runs[index] = RoleRun(returncode, False, int(time.monotonic() - started))
-                    elif time.monotonic() - started >= launches[index].timeout_seconds:
-                        _stop_group(role)
-                        runs[index] = RoleRun(None, True, int(time.monotonic() - started))
-                if any(run is None for run in runs):
-                    time.sleep(POLL_SECONDS)
-        except stop_signals.RelayStopped as stopped:
-            _stop_groups_whatever_comes(roles)
-            ending_signal = stopped.signal_number
-        except BaseException:
-            _stop_groups_whatever_comes(roles)
-            raise
+    io_pairs = [
+        _prepare_io(launch.stdin_text, launch.capture_artifact is not None and not launch.provider_writes_artifact)
+        for launch in launches
+    ]
+    try:
+        with stop_signals.raised():
+            try:
+                for launch, (stdin_file, stdout_file) in zip(launches, io_pairs):
+                    popen_kwargs: dict = {"cwd": launch.cwd, "env": launch.env, "start_new_session": True}
+                    if stdin_file is not None:
+                        popen_kwargs["stdin"] = stdin_file
+                    if stdout_file is not None:
+                        popen_kwargs["stdout"] = stdout_file
+                    roles.append(subprocess.Popen(launch.command, **popen_kwargs))
+                while any(run is None for run in runs):
+                    for index, role in enumerate(roles):
+                        if runs[index] is not None:
+                            continue
+                        returncode = role.poll()
+                        if returncode is not None:
+                            runs[index] = RoleRun(returncode, False, int(time.monotonic() - started))
+                        elif time.monotonic() - started >= launches[index].timeout_seconds:
+                            _stop_group(role)
+                            runs[index] = RoleRun(None, True, int(time.monotonic() - started))
+                    if any(run is None for run in runs):
+                        time.sleep(POLL_SECONDS)
+            except stop_signals.RelayStopped as stopped:
+                _stop_groups_whatever_comes(roles)
+                ending_signal = stopped.signal_number
+            except BaseException:
+                _stop_groups_whatever_comes(roles)
+                raise
+    finally:
+        for launch, (stdin_file, stdout_file), run in zip(launches, io_pairs, runs):
+            _finish_io(stdin_file, stdout_file, run.returncode if run is not None else None,
+                       launch.capture_artifact, launch.provider_writes_artifact)
     if ending_signal is not None:
         os.kill(os.getpid(), ending_signal)  # with Relay's own handler back in place
         raise stop_signals.RelayStopped(ending_signal)  # reached only when that handler returns
@@ -660,13 +787,19 @@ class AlongsideRun:
     limit_source: str
 
 
-def _record_the_end(task_id: str, phase: str, step: int | None, run: RoleRun, config: dict) -> None:
+def _record_the_end(task_id: str, phase: str, step: int | None, run: RoleRun, config: dict, *,
+                    launch: LaunchSettings | None = None,
+                    invocation: providers.PreparedInvocation | None = None) -> None:
     """The ledger's record that a role Relay started has ended. One the
     time limit stopped has a record of its own (time_limit_stop)."""
     if step is None or run.timed_out or not settings._sqlite_enabled(config):
         return
+    provider = invocation.provider if invocation is not None else (launch.provider if launch else None)
+    model = launch.model if launch is not None else None
+    sandbox = invocation.sandbox if invocation is not None else (launch.sandbox if launch else None)
     db.record_role_ended(settings.get_db_connection(), task_id, phase=phase, step=step,
-                         exit_code=run.returncode, ran_seconds=int(run.ran_seconds))
+                         exit_code=run.returncode, ran_seconds=int(run.ran_seconds),
+                         provider=provider, model=model, sandbox=sandbox)
 
 
 def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dict, *,
@@ -689,28 +822,33 @@ def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dic
     launch, other_launch = launch_settings(phase, config), launch_settings(other_phase, config)
     _announce_launch(phase, launch, cwd)
     _announce_launch(other_phase, other_launch, None)
+    inv = role_invocation(phase, agent_name, prompt, launch, cwd=cwd, task_id=task_id)
+    other_inv = role_invocation(other_phase, other_name, other_prompt, other_launch, cwd=cwd, task_id=task_id)
     try:
         run, other_run = run_roles_together([
-            RoleLaunch(claude_command(agent_name, prompt, launch), cwd, launch.timeout_seconds,
-                       role_env(launch)),
-            RoleLaunch(claude_command(other_name, other_prompt, other_launch), cwd,
-                       other_launch.timeout_seconds, role_env(other_launch))])
+            RoleLaunch(inv.command, cwd, launch.timeout_seconds, role_env(launch),
+                       stdin_text=inv.stdin_text, capture_artifact=inv.capture_artifact,
+                       provider_writes_artifact=inv.provider_writes_artifact),
+            RoleLaunch(other_inv.command, cwd, other_launch.timeout_seconds, role_env(other_launch),
+                       stdin_text=other_inv.stdin_text, capture_artifact=other_inv.capture_artifact,
+                       provider_writes_artifact=other_inv.provider_writes_artifact)])
     finally:
         awake.release(task_dir)
-    _record_the_end(task_id, phase, step, run, config)
+    _record_the_end(task_id, phase, step, run, config, launch=launch, invocation=inv)
     alongside = AlongsideRun(other_run, other_launch.timeout_seconds, other_launch.timeout_source)
     if run.timed_out:
         return _stop_after_time_limit(phase, task_id, step, run, launch.timeout_seconds, config,
                                       limit_source=launch.timeout_source), alongside
     if run.returncode != 0:
-        return _stop_after_a_failed_agent(phase, agent_name, task_id, run.returncode), alongside
+        return _stop_after_a_failed_agent(phase, agent_name, task_id, run.returncode,
+                                          provider=inv.provider), alongside
     return 0, alongside
 
 
 def invoke_agent(phase: str, task_id: str, prompt: str, config: dict,
                  auto: bool = False, cwd: str | None = None, then_run: str | None = None,
                  step: int | None = None):
-    """Invoke a Claude Code agent either automatically or by printing the command.
+    """Invoke a role agent either automatically or by printing the command.
 
     When cwd is set (the task's worktree), the agent subprocess runs there, so code work lands on the relay branch rather than in whatever
     directory relay happened to be invoked from. `then_run` is the command
@@ -719,7 +857,7 @@ def invoke_agent(phase: str, task_id: str, prompt: str, config: dict,
     for, which a time-limit stop records.
 
     Returns the exit code: 1 when an automatic run cannot start the role,
-    claude exits non-zero, or the role runs past its time limit, else 0.
+    the provider exits non-zero, or the role runs past its time limit, else 0.
     The caller passes it on.
     """
     agent_name = AGENT_NAMES.get(phase)
@@ -737,20 +875,27 @@ def invoke_agent(phase: str, task_id: str, prompt: str, config: dict,
     if auto:
         launch = launch_settings(phase, config)
         _announce_launch(phase, launch, cwd)
+        inv = role_invocation(phase, agent_name, prompt, launch, cwd=cwd, task_id=task_id)
         try:
             env = role_env(launch)
+            extra: dict = {}
             if env is not None:
-                run = run_role(claude_command(agent_name, prompt, launch), cwd, launch.timeout_seconds, env=env)
-            else:
-                run = run_role(claude_command(agent_name, prompt, launch), cwd, launch.timeout_seconds)
+                extra["env"] = env
+            if inv.stdin_text is not None:
+                extra["stdin_text"] = inv.stdin_text
+            if inv.capture_artifact is not None:
+                extra["capture_artifact"] = inv.capture_artifact
+                extra["provider_writes_artifact"] = inv.provider_writes_artifact
+            run = run_role(inv.command, cwd, launch.timeout_seconds, **extra)
         finally:
             awake.release(task_dir)
-        _record_the_end(task_id, phase, step, run, config)
+        _record_the_end(task_id, phase, step, run, config, launch=launch, invocation=inv)
         if run.timed_out:
             return _stop_after_time_limit(phase, task_id, step, run, launch.timeout_seconds, config,
                                           limit_source=launch.timeout_source)
         if run.returncode != 0:
-            return _stop_after_a_failed_agent(phase, agent_name, task_id, run.returncode)
+            return _stop_after_a_failed_agent(phase, agent_name, task_id, run.returncode,
+                                              provider=inv.provider)
     else:
         print(f"\n  Run this in Claude Code:\n")
         print(f"    @{phase} {prompt}\n")
@@ -838,12 +983,13 @@ def read_time_limit_stops(task_id: str, config: dict) -> list[dict]:
     return stops
 
 
-def _stop_after_a_failed_agent(phase: str, agent_name: str, task_id: str, exit_code: int) -> int:
-    """Say Relay stops, and return its exit code 1, when claude exited non-zero. The exit code
-    cannot tell a role that never started from one that failed part way,
-    so the line says both. The step stays recorded as
-    dispatched, with no report."""
-    print(f"\n  The {agent_name} role did not start or did not finish: claude exited with code "
+def _stop_after_a_failed_agent(phase: str, agent_name: str, task_id: str, exit_code: int, *,
+                               provider: str = providers.DEFAULT_PROVIDER) -> int:
+    """Say Relay stops, and return its exit code 1, when the role runner
+    exited non-zero. The exit code cannot tell a role that never started
+    from one that failed part way, so the line says both. The step stays
+    recorded as dispatched, with no report."""
+    print(f"\n  The {agent_name} role did not start or did not finish: {provider} exited with code "
           f"{exit_code}. Relay stopped here; nothing moved past this step.")
     if phase in settings.PIPELINE_ORDER or phase == settings.ARBITER:
         print(f"  To hand it the same step again: {settings._CLI_CMD} run {task_id}")

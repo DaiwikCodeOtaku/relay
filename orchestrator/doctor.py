@@ -24,6 +24,7 @@ from typing import NamedTuple
 import audit_ledger
 import db
 import install_layout
+import providers
 import registry
 import settings
 from printable import printable
@@ -88,7 +89,24 @@ def check_programs() -> list[Finding]:
         findings += error("git is not on PATH", "install git")
     if shutil.which("claude") is None:
         findings += warn("claude is not on PATH, so --auto cannot start a role", "install Claude Code")
-    return findings or ok("git and claude are on PATH")
+    try:
+        config = settings.load_config()
+    except (Exception, SystemExit):  # noqa: BLE001 - check_config reports broken config
+        config = {}
+    for label, binary in providers.configured_provider_binaries(config):
+        if binary == "claude":
+            continue
+        if shutil.which(binary) is None:
+            findings += warn(
+                f"{binary} (configured for provider '{label}') is not on PATH",
+                f"install {binary} or switch that role's provider in {settings.CONFIG_PATH}",
+            )
+    if findings:
+        return findings
+    extras = [name for name in providers.detected_providers() if name != "claude"]
+    if extras:
+        return ok(f"git and claude are on PATH (also available: {', '.join(extras)})")
+    return ok("git and claude are on PATH")
 
 
 def check_config() -> list[Finding]:
