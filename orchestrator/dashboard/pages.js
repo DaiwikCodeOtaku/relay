@@ -530,11 +530,12 @@ function liveOutputOf(task) {
   };
 
   const refresh = async () => {
-    if (inFlight || !details.open) return;
+    if (inFlight) return;
+    if (!details.isConnected || !details.open) { stop(); return; }
     inFlight = true;
     try {
       const info = await ask(`/api/tasks/${encodeURIComponent(task.id)}/live`);
-      if (!details.isConnected || !details.open) return;
+      if (!details.isConnected || !details.open) { stop(); return; }
       renderInfo(info);
       if (info.running) {
         stop();
@@ -543,6 +544,12 @@ function liveOutputOf(task) {
     } catch (problem) {
       if (details.isConnected && details.open) {
         body.replaceChildren(h("p", { class: "alert" }, problem.message || "Could not load live output."));
+        if (task.state === "running") {
+          stop();
+          timer = setTimeout(refresh, document.hidden ? 15000 : 5000);
+        }
+      } else {
+        stop();
       }
     } finally {
       inFlight = false;
