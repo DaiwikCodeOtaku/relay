@@ -96,7 +96,10 @@ def test_codex_reviewer_defaults_to_read_only_with_output_file_and_stdin(isolate
     assert inv.sandbox == "read-only"
     assert inv.provider_writes_artifact is True
     assert inv.capture_artifact == (isolated_tasks / "04-reviewer.md").resolve()
-    assert inv.command[:4] == ["codex", "exec", "--ephemeral", "--skip-git-repo-check"]
+    assert inv.command[:6] == [
+        "codex", "exec", "--ephemeral", "--skip-git-repo-check",
+        "--ignore-user-config", "--ignore-rules",
+    ]
     assert "project_doc_max_bytes=0" in inv.command
     assert "project_doc_fallback_filenames=[]" in inv.command
     assert "-s" in inv.command and "read-only" in inv.command
@@ -110,16 +113,23 @@ def test_codex_reviewer_defaults_to_read_only_with_output_file_and_stdin(isolate
     assert "READ-ONLY OUTPUT RULE" in inv.stdin_text
 
 
-def test_codex_builder_requires_explicit_danger_full_access_for_commits(isolated_tasks):
-    # Default Codex Builder warns and falls back to claude because workspace-write
-    # blocks .git commits inside a linked worktree.
-    fallback = agents.launch_settings("builder", {"roles": {"builder": {"provider": "codex"}}})
-    assert fallback.provider == "claude"
-    assert any("git commits" in w for w in fallback.warnings)
+def test_codex_builder_requires_explicit_danger_full_access_for_commits(isolated_tasks, monkeypatch, capsys):
+    # Default Codex Builder is refused (never silently falls back to Claude with
+    # bypassPermissions or a Codex model) because workspace-write blocks .git commits.
+    ran = []
+    monkeypatch.setattr(agents, "run_role", lambda *a, **kw: ran.append(a) or agents.RoleRun(0, False, 1))
+    blocked_cfg = {"keep_awake_seconds": 0, "roles": {"builder": {"provider": "codex", "model": "o3"}}}
+    launch_blocked = agents.launch_settings("builder", blocked_cfg)
+    assert launch_blocked.blocked_reason is not None and "danger-full-access" in launch_blocked.blocked_reason
+    assert agents.invoke_agent("builder", TASK, _prompt_with_artifact(isolated_tasks, "03-builder.md"),
+                               blocked_cfg, auto=True) == 1
+    assert ran == []
+    assert "refused to start builder" in capsys.readouterr().out.lower()
 
     # Explicit danger-full-access runs Codex Builder cleanly with --add-dir.
     config = {"roles": {"builder": {"provider": "codex", "sandbox": "danger-full-access"}}}
     launch = agents.launch_settings("builder", config)
+    assert launch.blocked_reason is None
     prompt = _prompt_with_artifact(isolated_tasks, "03-builder.md")
     inv = agents.role_invocation("builder", "Builder", prompt, launch, cwd="/repo/wt", task_id=TASK)
 
@@ -188,6 +198,7 @@ def test_custom_provider_expands_safe_placeholders(isolated_tasks, tmp_path):
         "--out", str((isolated_tasks / "04-reviewer.md").resolve()),
     ]
     assert inv.sandbox is None
+    assert inv.capture_artifact == (isolated_tasks / "04-reviewer.md").resolve()
 
 
 # ---------------------------------------------------------------------------
@@ -363,10 +374,17 @@ def test_codex_review_regressions_relative_exec_parallel_path_stale_report_and_c
     assert run.returncode == 0
     assert not target.exists()
 
-    # 6. Non-Claude providers receive RELAY_SESSION so they cannot record owner sign-offs.
+    # 6. Non-Claude providers receive RELAY_SESSION even when inherited value is whitespace-only.
     grok_launch = agents.launch_settings("security", {"roles": {"security": {"provider": "grok"}}})
-    env = agents.role_env(grok_launch, base_env={"PATH": "/usr/bin"})
+    env = agents.role_env(grok_launch, base_env={"PATH": "/usr/bin", "RELAY_SESSION": "   "})
     assert env is not None and env.get("RELAY_SESSION") == "Relay grok"
+
+    # 6b. Unlink failure on a pre-existing stale report aborts launch instead of ignoring it.
+    target.write_text("---\ntask_id: multi-model\nverdict: approved\n---\nStale.\n")
+    link = isolated_tasks / "04-symlink.md"
+    link.symlink_to(target)
+    with pytest.raises(OSError, match="symlink"):
+        agents._prepare_io(None, True, link)
 
     # 7. Global provider: custom with per-role command is discovered by configured_provider_binaries.
     bins = providers.configured_provider_binaries({

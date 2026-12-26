@@ -351,22 +351,31 @@ def _step(step: dict, reports, run: dict | None, commit: str | None,
 
 
 def _step_providers(task_id: str) -> dict[int, dict]:
-    """The provider, model and sandbox recorded when each step's role ended."""
+    """The provider, model and sandbox recorded when each step's role ended,
+    or when an adopted parallel Security report became a step."""
     conn = settings.get_db_connection()
     found: dict[int, dict] = {}
-    for step_num, raw in conn.execute(
-            "SELECT step, payload FROM events WHERE task_id = ? AND event_type = ? AND step IS NOT NULL ORDER BY id",
-            (task_id, db.EVENT_ROLE_ENDED)):
+    for event_type, step_num, raw in conn.execute(
+            "SELECT event_type, step, payload FROM events WHERE task_id = ? AND event_type IN (?, ?) ORDER BY id",
+            (task_id, db.EVENT_ROLE_ENDED, db.EVENT_PARALLEL_GATE)):
         try:
             payload = json.loads(raw) if raw else {}
         except (ValueError, RecursionError):
             continue
-        if isinstance(payload, dict) and payload.get("provider"):
-            found[step_num] = {
-                "provider": payload.get("provider"),
-                "model": payload.get("model"),
-                "sandbox": payload.get("sandbox"),
-            }
+        if not isinstance(payload, dict) or not payload.get("provider"):
+            continue
+        if event_type == db.EVENT_ROLE_ENDED and isinstance(step_num, int):
+            target_step = step_num
+        elif (event_type == db.EVENT_PARALLEL_GATE and payload.get("what") == "adopted"
+              and isinstance(payload.get("step"), int)):
+            target_step = payload["step"]
+        else:
+            continue
+        found[target_step] = {
+            "provider": payload.get("provider"),
+            "model": payload.get("model"),
+            "sandbox": payload.get("sandbox"),
+        }
     return found
 
 
@@ -668,7 +677,7 @@ def _where_the_work_is(status: dict, config: dict) -> tuple[str, str, str] | str
     if not last:
         return "The task's branch cannot be found in the repository."
     fork = (_git(folder, "merge-base", base, last) or "").strip()
-    return (folder, fork, last) if fork else "The branch shares no history with its base."
+    return (folder, base, fork, last) if fork else "The branch shares no history with its base."
 
 
 def changes(task_id: str, config: dict, path: str | None = None) -> dict:
@@ -676,7 +685,7 @@ def changes(task_id: str, config: dict, path: str | None = None) -> dict:
     found = _where_the_work_is(read_api.status_payload(task_id, config), config)
     if isinstance(found, str):
         return {"files": [], "commits": [], "problem": found}
-    folder, fork, last = found
+    folder, base, fork, last = found
     safe = ("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames")
     if path is not None:
         patch = _git(folder, "diff", *safe, fork, last, "--", f":(top,literal){path}")
@@ -684,7 +693,7 @@ def changes(task_id: str, config: dict, path: str | None = None) -> dict:
                 "problem": "git could not show this file" if patch is None else None}
     numbers = _git(folder, "diff", *safe, "--numstat", "-z", fork, last)
     log = _git(folder, "log", "--no-show-signature", "--max-count=50", "--format=%H%x1f%s%x1f%cI", f"{fork}..{last}")
-    base_data, _ = evidence.profile_at(Path(folder), fork)
+    base_data, _ = evidence.profile_at(Path(folder), base)
     additions, _ = risk_hint.profile_additions(base_data)
     patterns = risk_hint.patterns_for(additions)
     files = []

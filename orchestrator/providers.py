@@ -276,16 +276,14 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
             emit_report_to_stdout=(read_only and resolved_artifact is not None),
         )
         command = [
-            "codex", "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
+            "codex", "exec", "--ephemeral", "--skip-git-repo-check",
+            "--ignore-user-config", "--ignore-rules",
             "-c", "project_doc_max_bytes=0",
             "-c", "project_doc_fallback_filenames=[]",
             "-s", sandbox or "read-only",
         ]
         if cwd:
-            # Force the task worktree untrusted so branch-local .codex/config.toml
-            # cannot supply reviewer instructions even when a parent folder is trusted.
-            cwd_key = json.dumps(str(Path(cwd).resolve()))
-            command += ["-c", f'projects.{cwd_key}.trust_level="untrusted"', "-C", cwd]
+            command += ["-C", cwd]
         if launch.model:
             command += ["-m", launch.model]
         if launch.effort:
@@ -372,12 +370,11 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
         if not template:
             raise ValueError(f"provider 'custom' for phase '{phase}' requires a non-empty command list")
         resolved_exe = resolve_custom_executable(template[0])
-        configured_sb = getattr(launch, "sandbox", None)
-        read_only = configured_sb == "read-only"
+        capture_stdout_report = phase in READ_ONLY_PHASES and resolved_artifact is not None
         role_body = read_role_instructions(phase)
         combined = _compose_non_claude_prompt(
             phase, full_prompt, include_role_body=True,
-            emit_report_to_stdout=(read_only and resolved_artifact is not None),
+            emit_report_to_stdout=capture_stdout_report,
         )
         values = {
             "prompt": combined,
@@ -388,7 +385,7 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
             "cwd": cwd or "",
             "model": launch.model or "",
             "effort": launch.effort or "",
-            "sandbox": configured_sb or "",
+            "sandbox": "",
             "artifact": str(resolved_artifact) if resolved_artifact else "",
             "task_dir": str(task_dir) if task_dir else "",
         }
@@ -397,7 +394,7 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
             provider="custom",
             command=command,
             sandbox=None,
-            capture_artifact=resolved_artifact if read_only else None,
+            capture_artifact=resolved_artifact if capture_stdout_report else None,
             provider_writes_artifact=False,
         )
 

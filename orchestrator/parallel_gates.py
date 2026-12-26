@@ -115,6 +115,9 @@ class Report:
     commit: str
     beside_step: int
     duration_seconds: int | None
+    provider: str | None = None
+    model: str | None = None
+    sandbox: str | None = None
 
 
 def read(task_id: str, config: dict) -> list[dict]:
@@ -221,7 +224,10 @@ def waiting_report(task_id: str, state: dict, reviewer_step: int | None,
         return None
     duration = ran[-1].get("duration_seconds")
     return Report(path, verdict, commit, reviewer_step,
-                  duration if isinstance(duration, int) and not isinstance(duration, bool) else None)
+                  duration if isinstance(duration, int) and not isinstance(duration, bool) else None,
+                  provider=ran[-1].get("provider"),
+                  model=ran[-1].get("model"),
+                  sandbox=ran[-1].get("sandbox"))
 
 
 def adopt(task_id: str, state: dict, report: Report, config: dict) -> tuple[int, str]:
@@ -237,9 +243,16 @@ def adopt(task_id: str, state: dict, report: Report, config: dict) -> tuple[int,
         try:
             run_state.dispatch_step(task_id, state, PHASE, step, name, config)
             run_state.save_run_state(task_id, state, config)
-            _record(task_id, {"what": WHAT_ADOPTED, "phase": PHASE, "step": step,
-                              "beside_step": report.beside_step, "commit": report.commit,
-                              "report": name, "duration_seconds": report.duration_seconds})
+            adopted_payload = {"what": WHAT_ADOPTED, "phase": PHASE, "step": step,
+                               "beside_step": report.beside_step, "commit": report.commit,
+                               "report": name, "duration_seconds": report.duration_seconds}
+            if report.provider:
+                adopted_payload["provider"] = report.provider
+            if report.model:
+                adopted_payload["model"] = report.model
+            if report.sandbox:
+                adopted_payload["sandbox"] = report.sandbox
+            _record(task_id, adopted_payload)
         except BaseException:
             os.replace(task_dir / name, report.path)
             raise

@@ -337,6 +337,9 @@ class LaunchSettings:
     sandbox: str | None = None
     # Argv template list when provider == "custom".
     custom_command: tuple[str, ...] | None = None
+    # Non-None when this configuration cannot be launched safely (e.g., Codex Builder
+    # without danger-full-access) and Relay must refuse instead of falling back.
+    blocked_reason: str | None = None
 
 
 def _is_whole_seconds(value) -> bool:
@@ -462,13 +465,13 @@ def launch_settings(phase: str, config: dict) -> LaunchSettings:
             f"Warning: roles.{phase}.provider is 'custom' without a valid command list; "
             f"using {providers.DEFAULT_PROVIDER}.")
         provider = providers.DEFAULT_PROVIDER
+    blocked_reason: str | None = None
     if provider == "codex" and phase == "builder" and sandbox != "danger-full-access":
-        warnings.append(
-            "Warning: codex workspace-write blocks git commits needed by Builder; "
-            "set roles.builder.sandbox: danger-full-access or use another provider. "
-            f"Using {providers.DEFAULT_PROVIDER}.")
-        provider = providers.DEFAULT_PROVIDER
-        sandbox = None
+        blocked_reason = (
+            "Codex workspace-write blocks git commits required by Builder. "
+            "Set roles.builder.sandbox: danger-full-access to allow Codex Builder, "
+            "or choose another provider for builder in Relay's config."
+        )
     if sandbox is not None and provider in ("claude", "grok", "custom"):
         warnings.append(
             f"Warning: roles.{phase}.sandbox ({sandbox!r}) is not enforced by provider "
@@ -476,7 +479,7 @@ def launch_settings(phase: str, config: dict) -> LaunchSettings:
         sandbox = None
     return LaunchSettings(model, effort, permission_mode, timeout_seconds, tuple(warnings),
                           _timeout_source(phase, own, config), autocompact_pct,
-                          provider, sandbox, custom_command)
+                          provider, sandbox, custom_command, blocked_reason)
 
 
 def role_env(launch: LaunchSettings, base_env: dict[str, str] | None = None) -> dict[str, str] | None:
@@ -489,7 +492,7 @@ def role_env(launch: LaunchSettings, base_env: dict[str, str] | None = None) -> 
     if launch.autocompact_pct is None and "RELAY_VIA" not in env and not non_claude:
         return None
     env.pop("RELAY_VIA", None)
-    if non_claude and not env.get("RELAY_SESSION"):
+    if non_claude and not env.get("RELAY_SESSION", "").strip():
         env["RELAY_SESSION"] = f"Relay {launch.provider}"
     if launch.autocompact_pct is not None:
         env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(launch.autocompact_pct)
@@ -607,13 +610,13 @@ def _stop_group_whatever_comes(role: subprocess.Popen) -> None:
 def _prepare_io(stdin_text: str | None, capture_stdout: bool, capture_artifact: Path | None = None):
     """Open anonymous temp files for stdin/stdout when needed so subprocess
     I/O never deadlocks on OS pipe buffers and leaves nothing behind on disk.
-    Any pre-existing non-symlink file at `capture_artifact` is cleared before
-    launching so a stale report can never survive an empty or failed capture."""
-    if capture_artifact is not None and not capture_artifact.is_symlink():
-        try:
-            capture_artifact.unlink(missing_ok=True)
-        except OSError:
-            pass
+    Any pre-existing file at `capture_artifact` is cleared before launching;
+    if it is a symlink or cannot be removed, raise OSError to abort launch so
+    a stale approval can never survive an empty or failed capture."""
+    if capture_artifact is not None:
+        if capture_artifact.is_symlink():
+            raise OSError(f"refusing to use symlink artifact destination: {capture_artifact}")
+        capture_artifact.unlink(missing_ok=True)
     stdin_file = None
     stdout_file = None
     if stdin_text is not None:
@@ -847,8 +850,12 @@ def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dic
               f"Nothing was started.")
         return 1, None
     keep_prompt(task_id, step, prompt)
-    task_dir = _hold_awake(phase, task_id, config)
     launch, other_launch = launch_settings(phase, config), launch_settings(other_phase, config)
+    for blocked in (launch.blocked_reason, other_launch.blocked_reason):
+        if blocked:
+            print(f"\n  Relay refused to start: {blocked} Nothing was started.")
+            return 1, None
+    task_dir = _hold_awake(phase, task_id, config)
     _announce_launch(phase, launch, cwd)
     _announce_launch(other_phase, other_launch, None)
     inv = role_invocation(phase, agent_name, prompt, launch, cwd=cwd, task_id=task_id)
@@ -861,6 +868,9 @@ def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dic
             RoleLaunch(other_inv.command, cwd, other_launch.timeout_seconds, role_env(other_launch),
                        stdin_text=other_inv.stdin_text, capture_artifact=other_inv.capture_artifact,
                        provider_writes_artifact=other_inv.provider_writes_artifact)])
+    except OSError as problem:
+        print(f"\n  Relay could not prepare the role launch ({problem}). Nothing was started.")
+        return 1, None
     finally:
         awake.release(task_dir)
     _record_the_end(task_id, phase, step, run, config, launch=launch, invocation=inv)
@@ -906,6 +916,10 @@ def invoke_agent(phase: str, task_id: str, prompt: str, config: dict,
 
     if auto:
         launch = launch_settings(phase, config)
+        if launch.blocked_reason:
+            awake.release(task_dir)
+            print(f"\n  Relay refused to start {phase}: {launch.blocked_reason} Nothing was started.")
+            return 1
         _announce_launch(phase, launch, cwd)
         inv = role_invocation(phase, agent_name, prompt, launch, cwd=cwd, task_id=task_id)
         try:
@@ -919,6 +933,9 @@ def invoke_agent(phase: str, task_id: str, prompt: str, config: dict,
                 extra["capture_artifact"] = inv.capture_artifact
                 extra["provider_writes_artifact"] = inv.provider_writes_artifact
             run = run_role(inv.command, cwd, launch.timeout_seconds, **extra)
+        except OSError as problem:
+            print(f"\n  Relay could not prepare the role launch ({problem}). Nothing was started.")
+            return 1
         finally:
             awake.release(task_dir)
         _record_the_end(task_id, phase, step, run, config, launch=launch, invocation=inv)
