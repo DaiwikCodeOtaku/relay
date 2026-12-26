@@ -39,17 +39,17 @@ def test_live_stream_tails_log_and_flags_hung_process(tmp_path, monkeypatch):
     log_file.write_text("line 1\nline 2\nstill going\n")
 
     now = datetime.now(timezone.utc)
-    # 1. Fresh log -> not hung
+    # 1. Fresh bound log -> not hung
     os.utime(log_file, (now.timestamp(), now.timestamp()))
     proc = running.Process(pid=12345, version="checkout", command="run",
                            started_at=(now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                           task="demo-task")
+                           task="demo-task", log_file=log_file.name)
     info = live_stream.live_status("demo-task", {"stale_output_minutes": 10}, process=proc, now=now)
     assert info["running"] is True
     assert info["hung"] is False
     assert "still going" in info["log_tail"]
 
-    # 2. Silent log (12m old > 10m threshold) -> flagged as hung
+    # 2. Silent bound log (12m old > 10m threshold) -> flagged as hung
     stale = (now - timedelta(minutes=12)).timestamp()
     os.utime(log_file, (stale, stale))
     info_hung = live_stream.live_status("demo-task", {"stale_output_minutes": 10}, process=proc, now=now)
@@ -57,7 +57,25 @@ def test_live_stream_tails_log_and_flags_hung_process(tmp_path, monkeypatch):
     assert info_hung["idle_seconds"] >= 12 * 60 - 2
     assert live_stream.hung_info("demo-task", proc, {"stale_output_minutes": 10}, now=now)[0] is True
 
-    # 3. Symlinked log file is ignored safely
+    # 3. Foreground run (no bound log_file) NEVER adopts a prior detached log even 1s earlier
+    fg_started = now - timedelta(minutes=11)
+    fg_proc = running.Process(pid=12346, version="checkout", command="run",
+                              started_at=fg_started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                              task="demo-task", log_file=None)
+    os.utime(log_file, ((fg_started - timedelta(seconds=1)).timestamp(),
+                        (fg_started - timedelta(seconds=1)).timestamp()))
+    info_fg = live_stream.live_status("demo-task", {"stale_output_minutes": 10}, process=fg_proc, now=now)
+    assert info_fg["running"] is True
+    assert info_fg["hung"] is False
+    assert info_fg["log_name"] is None
+    assert info_fg["log_tail"] == ""
+
+    # 4. FIFO in logs dir does not block open
+    fifo_log = logs_dir / "run-fifo-task-20261226-120000-000000.log"
+    os.mkfifo(fifo_log)
+    assert live_stream.read_log_tail(fifo_log) == ("", False, None)
+
+    # 5. Symlinked log file is ignored safely
     secret = tmp_path / "secret.txt"
     secret.write_text("TOP SECRET")
     link = tasks_dir / "demo-task" / "live"
@@ -157,6 +175,31 @@ def test_worktrees_skips_git_status_when_clean_filter_is_configured(tmp_path):
     assert not marker.exists()
 
 
+def test_worktrees_hides_cleanup_when_ledger_lookup_fails(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    wt = tmp_path / "wt-clean"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/x", str(wt)], cwd=repo, check=True)
+
+    monkeypatch.setattr(worktrees_view.registry, "projects", lambda: {"demo": repo})
+    # When ledger lookup fails (linked=None), cleanup MUST be suppressed
+    res_fail = worktrees_view.worktrees(linked=None)
+    assert res_fail["problem"] is not None
+    assert all(item["cleanup"] is None for item in res_fail["repos"][0]["worktrees"])
+    assert all(item["bare"] is False for item in res_fail["repos"][0]["worktrees"])
+    # When ledger lookup succeeds with no active task, targeted remove command is offered
+    res_ok = worktrees_view.worktrees(linked={})
+    assert res_ok["problem"] is None
+    non_main = [item for item in res_ok["repos"][0]["worktrees"] if not item["is_main"]]
+    assert len(non_main) == 1 and "worktree remove" in (non_main[0]["cleanup"] or "")
+
+
 def test_external_sessions_respects_opt_in_and_demo_guard(monkeypatch):
     assert worktrees_view.external_sessions({})["enabled"] is False
     # Quoted YAML string "false" must NOT enable external sessions
@@ -198,7 +241,7 @@ def test_hub_banner_counts_and_setup_installer(tmp_path, monkeypatch, capsys):
     assert code == 0 and "Installed /relay-setup" in msg
     installed = fake_home / ".claude" / "commands" / "relay-setup.md"
     assert installed.is_file() and "--dry-run" in installed.read_text()
-    assert "${RELAY_HOME:-~/Projects/.relay}/config.yaml" in installed.read_text()
+    assert '"${RELAY_HOME:-$HOME/Projects/.relay}/config.yaml"' in installed.read_text()
 
     # Refuses overwrite without --force
     code2, msg2 = hub_cli.install_setup_command(home=fake_home)

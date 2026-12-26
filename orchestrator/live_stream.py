@@ -86,6 +86,27 @@ def latest_log_file(task_id: str) -> Path | None:
     return candidates[-1][1]
 
 
+def log_for_process(task_id: str, process: running.Process | None) -> Path | None:
+    """Log file bound to `process` when running, or latest finished log when idle.
+    A running process with no bound `log_file` (e.g. a foreground terminal
+    `relay run`) has no live log and returns None so older logs are never
+    mistaken for the current invocation."""
+    if not running._is_plain_name(task_id):
+        return None
+    if process is None:
+        return latest_log_file(task_id)
+    if not process.log_file:
+        return None
+    detached_re = re.compile(rf"^run-{re.escape(task_id)}-{_DETACHED_TS_RE}$")
+    if not detached_re.match(process.log_file):
+        return None
+    logs_dir = settings.RELAY_HOME / "logs"
+    candidate = logs_dir / process.log_file
+    if _safe_regular_file(settings.RELAY_HOME, candidate):
+        return candidate
+    return None
+
+
 def _base_for(path: Path) -> Path | None:
     """Enclosing Relay root (`RELAY_HOME` preferred so `tasks` itself is checked)."""
     if settings.RELAY_HOME in path.parents:
@@ -106,6 +127,7 @@ def _open_regular_under(base: Path, target: Path) -> int | None:
         return None
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     odir = getattr(os, "O_DIRECTORY", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     try:
         dir_fd = os.open(base, os.O_RDONLY | odir | nofollow)
     except OSError:
@@ -115,7 +137,7 @@ def _open_regular_under(base: Path, target: Path) -> int | None:
             next_fd = os.open(part, os.O_RDONLY | odir | nofollow, dir_fd=dir_fd)
             os.close(dir_fd)
             dir_fd = next_fd
-        return os.open(rel.parts[-1], os.O_RDONLY | nofollow, dir_fd=dir_fd)
+        return os.open(rel.parts[-1], os.O_RDONLY | nofollow | nonblock, dir_fd=dir_fd)
     except OSError:
         return None
     finally:
@@ -167,7 +189,7 @@ def live_status(task_id: str, config: dict | None = None, *,
     """Live runtime snapshot and log tail for `task_id`."""
     current_time = now or datetime.now(timezone.utc)
     stale_minutes = _valid_stale_minutes(config)
-    log_path = latest_log_file(task_id)
+    log_path = log_for_process(task_id, process)
     tail_text, truncated, log_mtime = read_log_tail(log_path)
 
     if process is None:
@@ -187,14 +209,11 @@ def live_status(task_id: str, config: dict | None = None, *,
     started_dt = install_layout.parse_utc(process.started_at)
     elapsed = max(0, int((current_time - started_dt).total_seconds())) if started_dt else None
 
-    # Only judge output silence when this running invocation actually has a live
-    # log file (e.g. detached dashboard run or step live log). Foreground terminal
-    # runs have no live log, so Relay does not false-alarm them as hung.
+    # Only judge output silence when this running invocation has a bound live log.
     idle: int | None = None
     if log_mtime is not None:
         log_dt = datetime.fromtimestamp(log_mtime, tz=timezone.utc)
-        if started_dt is None or log_dt >= started_dt - timedelta_grace():
-            idle = max(0, int((current_time - log_dt).total_seconds()))
+        idle = max(0, int((current_time - log_dt).total_seconds()))
 
     hung = bool(idle is not None and idle >= stale_minutes * 60)
     return {
@@ -223,8 +242,7 @@ def hung_info(task_id: str, process: running.Process | None, config: dict | None
         return False, None
     current_time = now or datetime.now(timezone.utc)
     stale_minutes = _valid_stale_minutes(config)
-    started_dt = install_layout.parse_utc(process.started_at)
-    log_path = latest_log_file(task_id)
+    log_path = log_for_process(task_id, process)
     if log_path is None:
         return False, None
     base = _base_for(log_path)
@@ -240,7 +258,5 @@ def hung_info(task_id: str, process: running.Process | None, config: dict | None
         return False, None
     finally:
         os.close(fd)
-    if started_dt is not None and log_dt < started_dt - timedelta_grace():
-        return False, None
     idle = max(0, int((current_time - log_dt).total_seconds()))
     return bool(idle >= stale_minutes * 60), idle

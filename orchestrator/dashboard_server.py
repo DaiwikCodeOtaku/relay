@@ -40,6 +40,7 @@ import dashboard_view
 import db
 import live_stream
 import onboarding
+import read_api
 import running
 import settings
 import worktrees_view
@@ -176,13 +177,13 @@ class Overview:
                             if task["state"] not in (dashboard_view.DONE, dashboard_view.ABANDONED)]
             # Nor does a commit in a checkout, which can put an approval out of date.
             watched += [log for log in map(_commit_log, dashboard_view.open_checkouts().values()) if log]
-            # Nor does a running role's live log, which drives the hung-process badge.
+            # Nor does a running role's bound live log, which drives the hung-process badge.
+            live_procs = dashboard_view._live()
             has_running = False
             for task in document["tasks"]:
                 if task["state"] == dashboard_view.RUNNING:
                     has_running = True
-                    watched.append(settings.TASKS_DIR / task["id"] / live_stream.LIVE_SUBDIR)
-                    live_log = live_stream.latest_log_file(task["id"])
+                    live_log = live_stream.log_for_process(task["id"], live_procs.get(task["id"]))
                     if live_log is not None:
                         watched.append(live_log)
             if has_running:
@@ -240,6 +241,20 @@ class Handler(BaseHTTPRequestHandler):
             self._nothing_here()
 
     def _task(self, parts: list[str], query: str, config: dict):
+        if parts[1:] == ["live"]:
+            # Validate task existence briefly under the ledger lock, then read
+            # live process/log files outside the lock so log I/O never blocks reads.
+            def check_task():
+                task_id = dashboard_actions.task_id_of(parts[0])
+                read_api.status_payload(task_id, config)
+                return task_id
+            status, result = read(check_task)
+            if status != HTTPStatus.OK:
+                self._send_document(status, result)
+            else:
+                self._send_document(HTTPStatus.OK, dashboard_view.live_unlocked(result, config))
+            return
+
         def build():
             task_id = dashboard_actions.task_id_of(parts[0])
             if len(parts) == 1:
@@ -247,8 +262,6 @@ class Handler(BaseHTTPRequestHandler):
             if parts[1:] == ["changes"]:
                 named = urllib.parse.parse_qs(query).get("file")
                 return dashboard_view.changes(task_id, config, named[0] if named else None)
-            if parts[1:] == ["live"]:
-                return dashboard_view.live(task_id, config)
             if len(parts) == 3 and parts[1] == "reports":
                 return dashboard_view.report(task_id, urllib.parse.unquote(parts[2]), config)
             raise BadRequest("there is nothing at this address")

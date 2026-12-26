@@ -498,11 +498,20 @@ function facts(list) {
 function liveOutputOf(task) {
   const id = `${task.id}/live`;
   if (task.state === "running") opened.add(id);
-  const label = task.hung
-    ? `Live output (possibly hung, quiet ${lasted(task.idle_seconds || 0)})`
-    : task.state === "running" ? "Live output (running)" : "Latest run log";
-  return unfold(id, label, async () => {
-    const info = await ask(`/api/tasks/${encodeURIComponent(task.id)}/live`);
+  const body = h("div", null, h("p", { class: "quiet" }, "Loading…"));
+  const summary = h("summary", null, task.hung
+    ? "Live output (possibly hung)"
+    : task.state === "running" ? "Live output (running)" : "Latest run log");
+  const details = h("details", { open: opened.has(id) }, summary, body);
+
+  let timer = null;
+  let inFlight = false;
+  const stop = () => { if (timer) { clearTimeout(timer); timer = null; } };
+
+  const renderInfo = (info) => {
+    summary.textContent = info.hung
+      ? `Live output (possibly hung, quiet ${lasted(info.idle_seconds || 0)})`
+      : info.running ? "Live output (running)" : "Latest run log";
     const parts = [];
     if (info.hung) {
       parts.push(h("p", { class: "alert", role: "alert" },
@@ -517,8 +526,35 @@ function liveOutputOf(task) {
     } else {
       parts.push(h("p", { class: "quiet" }, info.running ? "Waiting for output from the running role." : "No live run log is recorded for this task."));
     }
-    return parts;
+    body.replaceChildren(...parts);
+  };
+
+  const refresh = async () => {
+    if (inFlight || !details.open) return;
+    inFlight = true;
+    try {
+      const info = await ask(`/api/tasks/${encodeURIComponent(task.id)}/live`);
+      if (!details.isConnected || !details.open) return;
+      renderInfo(info);
+      if (info.running) {
+        stop();
+        timer = setTimeout(refresh, document.hidden ? 15000 : 3000);
+      }
+    } catch (problem) {
+      if (details.isConnected && details.open) {
+        body.replaceChildren(h("p", { class: "alert" }, problem.message || "Could not load live output."));
+      }
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  details.addEventListener("toggle", () => {
+    if (details.open) { opened.add(id); refresh(); }
+    else { opened.delete(id); stop(); }
   });
+  if (details.open) queueMicrotask(refresh);
+  return details;
 }
 
 export function task(task) {
@@ -528,7 +564,7 @@ export function task(task) {
   const body = h("div", { class: "page task" },
     h("div", { class: "title" }, h("p", { class: "crumb" }, h("a", { href: "#/" }, "Tasks"), " / ", task.project), h("h1", null, task.title || task.id),
       h("p", { class: "meta" }, h("span", { class: `state ${task.state}` }, icon(task.state), STATE[task.state]),
-        task.hung && h("span", { class: "hung-tag" }, `Possibly hung (${lasted(task.idle_seconds || 0)} quiet)`),
+        task.hung && h("span", { class: "hung-tag" }, "Possibly hung"),
         task.running_since && h("span", null, `${role(task.phase)} at work for ${since(task.running_since)}`), h("span", null, "Changed ", when(task.updated))),
       track(task.steps.map((step) => [step.phase, step.open ? "open" : step.run?.outcome === "failed" || ["changes_requested", "fail", "findings", "blocked", "not-ready", "deploy-failed", "rolled-back"].includes(step.verdict) ? "bad" : "ok"]), task.state, true)),
     newsOf(task),
@@ -637,9 +673,9 @@ export function worktrees(data) {
           h("tbody", null, repo.worktrees.map((wt) => h("tr", null,
             h("td", null, h("code", null, wt.branch), wt.head && h("span", { class: "detail" }, wt.head), wt.is_main && h("span", { class: "detail" }, "main checkout")),
             h("td", { "data-name": "Folder" }, h("code", null, wt.path)),
-            h("td", { "data-name": "Status" }, !wt.exists ? "missing folder" : wt.dirty === 0 ? "clean" : wt.dirty > 0 ? `${count(wt.dirty, "change")} uncommitted` : "bare"),
+            h("td", { "data-name": "Status" }, !wt.exists ? "missing folder" : wt.bare ? "bare" : wt.dirty === null ? "status unavailable" : wt.dirty === 0 ? "clean" : `${count(wt.dirty, "change")} uncommitted`),
             h("td", { "data-name": "Task" }, wt.task ? [h("a", { href: `#/task/${encodeURIComponent(wt.task.id)}` }, wt.task.id), h("span", { class: "detail" }, wt.task.status)] : "ad-hoc"),
-            h("td", { "data-name": "Cleanup" }, wt.cleanup ? command(wt.cleanup) : h("span", { class: "quiet" }, wt.is_main ? "keep" : wt.dirty > 0 ? "dirty" : "in use"))))))))),
+            h("td", { "data-name": "Cleanup" }, wt.cleanup ? command(wt.cleanup) : h("span", { class: "quiet" }, wt.is_main ? "keep" : wt.dirty === null ? "unavailable" : wt.dirty > 0 ? "dirty" : "in use"))))))))),
     ext.enabled && h("section", { class: "group" },
       h("h2", null, "External Claude sessions", h("span", null, String((ext.sessions || []).length))),
       !(ext.sessions || []).length

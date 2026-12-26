@@ -45,6 +45,7 @@ class Process(NamedTuple):
     command: str
     started_at: str
     task: str | None = None  # the task the command works on; None when it names none
+    log_file: str | None = None  # bound log filename under RELAY_HOME/logs/ for detached runs
 
     def describe(self) -> str:
         return f"relay {self.command or '(no command)'} (process {self.pid}) on {self.version}"
@@ -144,6 +145,9 @@ def _make_record(relay_home: Path, version: str, command: str,
                    "started_at": install_layout.utc_text(datetime.now().astimezone())}
         if task:
             content["task"] = task  # a version from before this key passes over it
+        run_log = os.environ.get("RELAY_RUN_LOG")
+        if run_log and _is_plain_name(run_log) and len(run_log) <= 255:
+            content["log_file"] = run_log
         os.write(descriptor, json.dumps(content).encode())
         final = folder / f"{name}{RECORD_SUFFIX}"
         os.rename(hidden, final)
@@ -199,8 +203,10 @@ def _parse_record(content: bytes) -> Process | None:
         return None
     command = data.get("command") if isinstance(data.get("command"), str) else ""
     started_at = data.get("started_at") if isinstance(data.get("started_at"), str) else ""
+    raw_log = data.get("log_file")
+    log_file = raw_log if isinstance(raw_log, str) and _is_plain_name(raw_log) and len(raw_log) <= 255 else None
     return Process(pid, version, _safe_command([command]), started_at[:20],
-                   _task_or_none(data.get("task")))
+                   _task_or_none(data.get("task")), log_file)
 
 
 # ---------------------------------------------------------------------------

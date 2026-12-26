@@ -132,7 +132,8 @@ def start_run(task_id: str) -> dict:
     log = folder / f"run-{task_id}-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
     descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "wb") as output:
-        run = subprocess.Popen([sys.executable, str(RELAY), "run", task_id], env=_environment(),
+        run_env = {**_environment(), "RELAY_RUN_LOG": log.name}
+        run = subprocess.Popen([sys.executable, str(RELAY), "run", task_id], env=run_env,
                                cwd=settings.RELAY_HOME, stdin=subprocess.DEVNULL, stdout=output,
                                stderr=subprocess.STDOUT, start_new_session=True)
     until = time.monotonic() + START_SECONDS

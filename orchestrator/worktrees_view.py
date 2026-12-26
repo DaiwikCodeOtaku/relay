@@ -11,6 +11,7 @@ import json
 import os
 import shlex
 import sqlite3
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -97,24 +98,29 @@ def _has_git_filters(folder: Path) -> bool:
 def _dirty_count(folder: Path) -> int | None:
     if not folder.is_dir() or _has_git_filters(folder):
         return None
-    status = _run_git(folder, "-c", "core.hooksPath=/dev/null", "status", "--porcelain")
+    status = _run_git(folder, "-c", "core.hooksPath=/dev/null",
+                      "status", "--porcelain", "--ignore-submodules=all")
     if status is None:
         return None
     return sum(1 for line in status.splitlines() if line.strip())
 
 
-def task_by_worktree() -> dict[str, dict]:
-    """Map resolved worktree path -> latest Relay task dict from the read-only ledger.
+def task_by_worktree() -> dict[str, dict] | None:
+    """Map resolved worktree path -> latest Relay task dict from the read-only ledger,
+    or None if the ledger query failed. Active tasks always take precedence over closed
+    tasks sharing the same path even when timestamps tie.
     Called briefly while holding the ledger lock; git worktree commands run outside."""
     mapping: dict[str, dict] = {}
     try:
         conn = settings.get_db_connection()
         rows = conn.execute(
             "SELECT task_id, repo, status, current_phase, worktree_path, updated "
-            "FROM tasks WHERE worktree_path IS NOT NULL ORDER BY updated ASC"
+            "FROM tasks WHERE worktree_path IS NOT NULL "
+            "ORDER BY CASE WHEN status IN ('completed', 'abandoned') THEN 0 ELSE 1 END ASC, "
+            "updated ASC, task_id ASC"
         ).fetchall()
     except sqlite3.Error:
-        return mapping
+        return None
     for row in rows:
         raw_path = row["worktree_path"]
         if not raw_path:
@@ -132,15 +138,20 @@ def task_by_worktree() -> dict[str, dict]:
     return mapping
 
 
-def worktrees(linked: dict[str, dict] | None = None) -> dict:
+_UNSET = object()
+
+
+def worktrees(linked: dict[str, dict] | None | object = _UNSET) -> dict:
     """All git worktrees across every registered Relay repository."""
     try:
         projects = registry.projects()
     except registry.RegistryError as problem:
         return {"repos": [], "problem": str(problem)}
 
-    if linked is None:
+    if linked is _UNSET:
         linked = task_by_worktree()
+    ledger_ok = linked is not None
+    task_map = linked if ledger_ok else {}
     repos_out: list[dict] = []
     for alias, repo_path in sorted(projects.items()):
         repo_path = Path(repo_path).expanduser()
@@ -167,17 +178,20 @@ def worktrees(linked: dict[str, dict] | None = None) -> dict:
             is_main = idx == 0 or resolved == canonical_root
             exists = wt_path.is_dir()
             dirty = _dirty_count(wt_path) if exists and not entry["bare"] else None
-            task = linked.get(resolved)
-            # Only offer a targeted per-worktree remove command for an existing,
-            # clean, non-main, closed/unlinked worktree (never repo-wide `prune`).
+            task = task_map.get(resolved)
+            # Only offer a targeted per-worktree remove command when the ledger
+            # lookup succeeded and the worktree is existing, clean, non-main,
+            # and unlinked or closed (never repo-wide `prune`).
             cleanup = None
-            if not is_main and exists and dirty == 0 and (not task or task["status"] in ("completed", "abandoned")):
+            if (ledger_ok and not is_main and exists and not entry["bare"]
+                    and dirty == 0 and (not task or task["status"] in ("completed", "abandoned"))):
                 cleanup = f"git -C {shlex.quote(str(repo_path))} worktree remove {shlex.quote(str(wt_path))}"
             items.append({
                 "path": _home_as_tilde(wt_path),
                 "branch": printable(entry["branch"], 120) if entry["branch"] else ("detached" if entry["detached"] else "bare"),
                 "head": entry["head"],
                 "is_main": is_main,
+                "bare": bool(entry["bare"]),
                 "exists": exists,
                 "dirty": dirty,
                 "task": task,
@@ -185,61 +199,109 @@ def worktrees(linked: dict[str, dict] | None = None) -> dict:
             })
         repos_out.append({"alias": alias, "path": _home_as_tilde(repo_path),
                           "worktrees": items, "problem": None})
-    return {"repos": repos_out, "problem": None}
+    problem = None if ledger_ok else "Could not read Relay's ledger to match tasks; cleanup commands are hidden."
+    return {"repos": repos_out, "problem": problem}
 
 
 def external_sessions(config: dict | None) -> dict:
     """Optional read-only summary of recent local Claude Code sessions.
-    Disabled unless config sets boolean `show_external_sessions: true`, and always off in demo."""
+    Disabled unless config sets boolean `show_external_sessions: true`, and always off in demo.
+    Walks ~/.claude/projects via O_NOFOLLOW dir_fd so symlinks and TOCTOU swaps
+    cannot redirect reads outside ~/.claude/projects."""
     if os.environ.get("RELAY_DEMO") or (config or {}).get("show_external_sessions") is not True:
         return {"enabled": False, "sessions": []}
-    claude_dir = Path.home() / ".claude"
-    if claude_dir.is_symlink():
-        return {"enabled": True, "sessions": []}
-    projects_dir = claude_dir / "projects"
-    if not projects_dir.is_dir() or projects_dir.is_symlink():
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+
+    home_fd = claude_fd = projects_fd = None
+    try:
+        home_fd = os.open(Path.home(), os.O_RDONLY | odir)
+        claude_fd = os.open(".claude", os.O_RDONLY | odir | nofollow, dir_fd=home_fd)
+        projects_fd = os.open("projects", os.O_RDONLY | odir | nofollow, dir_fd=claude_fd)
+    except OSError:
+        for fd in (projects_fd, claude_fd, home_fd):
+            if fd is not None:
+                os.close(fd)
         return {"enabled": True, "sessions": []}
 
     now = time.time()
-    candidates: list[tuple[float, Path]] = []
+    candidates: list[tuple[float, str, str]] = []
     try:
-        for folder in projects_dir.iterdir():
-            if not folder.is_dir() or folder.is_symlink():
+        for folder_name in os.listdir(projects_fd):
+            try:
+                folder_fd = os.open(folder_name, os.O_RDONLY | odir | nofollow, dir_fd=projects_fd)
+            except OSError:
                 continue
-            for item in folder.glob("*.jsonl"):
-                if item.is_symlink() or not item.is_file():
-                    continue
-                try:
-                    mtime = item.stat().st_mtime
-                except OSError:
-                    continue
-                if now - mtime <= SESSION_WINDOW_SECONDS:
-                    candidates.append((mtime, item))
+            try:
+                for file_name in os.listdir(folder_fd):
+                    if not file_name.endswith(".jsonl"):
+                        continue
+                    try:
+                        st = os.lstat(file_name, dir_fd=folder_fd)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if now - st.st_mtime <= SESSION_WINDOW_SECONDS:
+                        candidates.append((st.st_mtime, folder_name, file_name))
+            except OSError:
+                pass
+            finally:
+                os.close(folder_fd)
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        sessions_out: list[dict] = []
+        for _mtime, folder_name, file_name in candidates[:MAX_EXTERNAL_SESSIONS]:
+            try:
+                folder_fd = os.open(folder_name, os.O_RDONLY | odir | nofollow, dir_fd=projects_fd)
+            except OSError:
+                continue
+            try:
+                file_fd = os.open(file_name, os.O_RDONLY | nofollow | nonblock, dir_fd=folder_fd)
+            except OSError:
+                os.close(folder_fd)
+                continue
+            try:
+                info = _summarize_session_fd(file_fd, Path(file_name).stem, now)
+                if info is not None:
+                    sessions_out.append(info)
+            finally:
+                os.close(file_fd)
+                os.close(folder_fd)
+        return {"enabled": True, "sessions": sessions_out}
     except OSError:
         return {"enabled": True, "sessions": []}
-
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    sessions_out: list[dict] = []
-    for mtime, path in candidates[:MAX_EXTERNAL_SESSIONS]:
-        info = _summarize_session_tail(path, now - mtime)
-        if info is not None:
-            sessions_out.append(info)
-    return {"enabled": True, "sessions": sessions_out}
+    finally:
+        for fd in (projects_fd, claude_fd, home_fd):
+            if fd is not None:
+                os.close(fd)
 
 
-def _summarize_session_tail(path: Path, age_seconds: float) -> dict | None:
+def _summarize_session_fd(fd: int, stem: str, now: float) -> dict | None:
     try:
-        size = path.stat().st_size
-        with open(path, "rb") as handle:
-            if size > SESSION_TAIL_BYTES:
-                handle.seek(size - SESSION_TAIL_BYTES)
-            raw = handle.read(SESSION_TAIL_BYTES)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        size = st.st_size
+        if size > SESSION_TAIL_BYTES:
+            os.lseek(fd, size - SESSION_TAIL_BYTES, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = SESSION_TAIL_BYTES
+        while remaining > 0:
+            part = os.read(fd, remaining)
+            if not part:
+                break
+            chunks.append(part)
+            remaining -= len(part)
+        raw = b"".join(chunks)
     except OSError:
         return None
+    age_seconds = max(0.0, now - st.st_mtime)
     lines = raw.decode("utf-8", errors="replace").splitlines()
     if size > SESSION_TAIL_BYTES and lines:
         lines = lines[1:]
-    tab = path.stem[:12]
+    tab = stem[:12]
     cwd = None
     waiting = False
     status = ""
@@ -272,7 +334,7 @@ def _summarize_session_tail(path: Path, age_seconds: float) -> dict | None:
         if status and cwd:
             break
     return {
-        "id": path.stem,
+        "id": stem,
         "tab": printable(tab, 32),
         "folder": printable(cwd, 120) if cwd else None,
         "minutes": max(0, int(age_seconds // 60)),

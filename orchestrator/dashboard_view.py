@@ -178,13 +178,13 @@ def _row(task: dict, live: dict, ended: dict, checkouts: dict, config: dict | No
     checkout = checkouts.get(task_id)
     state, problem = _state(task, live, ended, bool(checkout) and not Path(checkout).is_dir())
     process = live.get(task_id)
-    hung, idle_seconds = live_stream.hung_info(task_id, process, config) if state == RUNNING else (False, None)
+    hung, _ = live_stream.hung_info(task_id, process, config) if state == RUNNING else (False, None)
     return {"id": task_id, "title": brief_of(task_id)["title"], "project": task["repo"], "state": state,
             "line": board_view.row_line(task, datetime.now()) if state in (NEEDS_YOU, DONE, ABANDONED) else None,
             "phase": latest.get("phase") or task["current_phase"], "step": latest.get("step"),
             "verdict": latest.get("verdict"), "started": latest.get("started"),
             "running_since": process.started_at if process else None,
-            "hung": hung, "idle_seconds": idle_seconds,
+            "hung": hung,
             "created": task["created"], "updated": _latest(task["updated"], ended.get((task_id, latest.get("step")))),
             "gate_kind": task["gate_kind"],
             "problem": problem}
@@ -321,11 +321,11 @@ def task(task_id: str, config: dict) -> dict:
             step["at"] = latest["started"]
     gate = _gate(status, reports)
     process = _live().get(task_id)
-    hung, idle_seconds = live_stream.hung_info(task_id, process, config) if state == RUNNING else (False, None)
+    hung, _ = live_stream.hung_info(task_id, process, config) if state == RUNNING else (False, None)
     return {"id": task_id, "title": brief_of(task_id)["title"], "project": summary["repo"], "state": state,
             "problem": problem, "phase": (latest or {}).get("phase") or summary["current_phase"],
             "running_since": process.started_at if process else None,
-            "hung": hung, "idle_seconds": idle_seconds,
+            "hung": hung,
             "created": summary["created"], "updated": _latest(
                 summary["updated"], ended.get((task_id, (status["latest_step"] or {}).get("step")))), "branch": summary["branch"],
             "base": summary["base"], "checkout": _home_as_tilde(checkout) if checkout else None,
@@ -722,13 +722,18 @@ def changes(task_id: str, config: dict, path: str | None = None) -> dict:
 # Health and settings
 # ---------------------------------------------------------------------------
 
-def live(task_id: str, config: dict) -> dict:
-    """Live process snapshot, hung-process status, and log tail for `task_id`."""
-    read_api.status_payload(task_id, config)
+def live_unlocked(task_id: str, config: dict) -> dict:
+    """Live process snapshot, hung-process status, and log tail without holding the ledger lock."""
     return live_stream.live_status(task_id, config, process=_live().get(task_id))
 
 
-def worktrees(config: dict, linked: dict | None = None) -> dict:
+def live(task_id: str, config: dict) -> dict:
+    """Live process snapshot, hung-process status, and log tail for `task_id`."""
+    read_api.status_payload(task_id, config)
+    return live_unlocked(task_id, config)
+
+
+def worktrees(config: dict, linked: dict | None | object = worktrees_view._UNSET) -> dict:
     """Registered repo worktrees and (if opted in) external sessions."""
     return {
         **worktrees_view.worktrees(linked=linked),

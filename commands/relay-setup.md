@@ -12,7 +12,7 @@ Before asking the user anything, run ONE quick read-only shell check:
 - Detect installed AI CLIs on `PATH`: `claude`, `codex`, `agy`, `grok`
 - Check if `relay` is installed (`relay --version`, `relay doctor`)
 - Check if current directory is a git repo (`git rev-parse --show-toplevel`) and what test/lint runners exist (`pyproject.toml`, `package.json`, `*.sln`, `Makefile`, `ruff`, `tsc`, `pytest`)
-- Check if `${RELAY_HOME:-~/Projects/.relay}/config.yaml` already exists (never overwrite silently)
+- Check if `"${RELAY_HOME:-$HOME/Projects/.relay}/config.yaml"` already exists (never overwrite silently)
 
 ### Step 2: Welcome + 5 crisp multi-choice questions
 Print a compact ASCII header:
@@ -46,7 +46,7 @@ Then use the interactive multi-choice question tool (`AskUserQuestion`) to walk 
    - `CLI / phone cards only (relay waiting / relay card)`
 
 ### Step 3: Preview diff & apply only after confirmation
-1. Show the exact proposed changes to `${RELAY_HOME:-~/Projects/.relay}/config.yaml` (and `.relay/profile.yaml` if setting up a repo).
+1. Show the exact proposed changes to `"${RELAY_HOME:-$HOME/Projects/.relay}/config.yaml"` (and `.relay/profile.yaml` if setting up a repo).
 2. If `--dry-run` was passed, stop here with `[DRY RUN - NO FILES WRITTEN]`.
 3. Otherwise ask for a single `Yes, apply` confirmation before writing any file.
 4. After applying, run `relay doctor` (and `relay profile <alias>` if a repo was initialized) and print the exact next command (`relay demo --dashboard` or `relay new ...`).
