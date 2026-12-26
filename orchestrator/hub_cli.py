@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -54,8 +54,12 @@ def _counts() -> tuple[int, int, int] | None:
         settings.use_read_only_ledger()
         tasks = read_api.list_payload(config).get("tasks") or []
         total = len(tasks)
-        waiting = sum(1 for t in tasks if t.get("waiting"))
-        active = sum(1 for t in tasks if t.get("status") in ("in_progress", "blocked") and not t.get("waiting"))
+        waiting = sum(1 for t in tasks if t.get("gate_state") == read_api.GATE_WAITING_ON_OWNER)
+        active = sum(
+            1 for t in tasks
+            if t.get("status") in ("in_progress", "blocked")
+            and t.get("gate_state") != read_api.GATE_WAITING_ON_OWNER
+        )
         return total, waiting, active
     except Exception:  # noqa: BLE001
         return None
@@ -88,22 +92,99 @@ def format_banner() -> str:
     return "\n".join(lines)
 
 
+def _open_or_mkdir_nofollow(parent_fd: int, name: str) -> int:
+    """Create `name` inside `parent_fd` if missing and open it as a real
+    directory without following symlinks."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    return os.open(name, os.O_RDONLY | odir | nofollow, dir_fd=parent_fd)
+
+
 def install_setup_command(*, force: bool = False, home: Path | None = None) -> tuple[int, str]:
-    """Copy Relay's optional `/relay-setup` slash command into ~/.claude/commands/."""
+    """Copy Relay's optional `/relay-setup` slash command into ~/.claude/commands/
+    without following symlinks on ~/.claude, ~/.claude/commands, or the target file."""
     source = settings.VERSION_DIR / "commands" / "relay-setup.md"
     if not source.is_file() or source.is_symlink():
         return 1, f"Setup command template not found at {source}."
-    target_dir = (home or Path.home()) / ".claude" / "commands"
+    root = home or Path.home()
+    root.mkdir(parents=True, exist_ok=True)
+    claude_dir = root / ".claude"
+    target_dir = claude_dir / "commands"
+    target = target_dir / "relay-setup.md"
+    if claude_dir.is_symlink():
+        return 1, f"Refusing to write into symlink directory {claude_dir}."
     if target_dir.is_symlink():
         return 1, f"Refusing to write into symlink directory {target_dir}."
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / "relay-setup.md"
     if target.is_symlink():
         return 1, f"Refusing to overwrite symlink {target}."
-    if target.exists() and not force:
-        return 1, f"{target} already exists. Pass --force to replace it."
-    shutil.copyfile(source, target)
-    return 0, f"Installed /relay-setup to {target}. Run `/relay-setup --dry-run` inside Claude Code to try it."
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    content = source.read_bytes()
+    root_fd = claude_fd = target_fd = None
+    try:
+        root_fd = os.open(root, os.O_RDONLY | odir)
+        try:
+            claude_fd = _open_or_mkdir_nofollow(root_fd, ".claude")
+        except OSError:
+            return 1, f"Refusing to write into symlink or invalid directory {claude_dir}."
+        try:
+            target_fd = _open_or_mkdir_nofollow(claude_fd, "commands")
+        except OSError:
+            return 1, f"Refusing to write into symlink or invalid directory {target_dir}."
+
+        if not force:
+            try:
+                fd = os.open("relay-setup.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644,
+                             dir_fd=target_fd)
+            except FileExistsError:
+                return 1, f"{target} already exists. Pass --force to replace it."
+            except OSError as problem:
+                return 1, f"Could not write {target}: {problem}"
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(content)
+            except OSError as problem:
+                try:
+                    os.unlink("relay-setup.md", dir_fd=target_fd)
+                except OSError:
+                    pass
+                return 1, f"Could not write {target}: {problem}"
+            return 0, f"Installed /relay-setup to {target}. Run `/relay-setup --dry-run` inside Claude Code to try it."
+
+        # With --force: refuse symlink target, write temp file in the pinned
+        # directory fd, then replace atomically via dir_fd.
+        try:
+            st = os.lstat("relay-setup.md", dir_fd=target_fd)
+            if stat.S_ISLNK(st.st_mode):
+                return 1, f"Refusing to overwrite symlink {target}."
+        except FileNotFoundError:
+            pass
+        tmp_name = f".relay-setup-{os.getpid()}-{os.urandom(4).hex()}"
+        try:
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644,
+                         dir_fd=target_fd)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(content)
+                os.replace(tmp_name, "relay-setup.md", src_dir_fd=target_fd, dst_dir_fd=target_fd)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name, dir_fd=target_fd)
+                except OSError:
+                    pass
+                raise
+        except OSError as problem:
+            return 1, f"Could not install {target}: {problem}"
+        return 0, f"Installed /relay-setup to {target}. Run `/relay-setup --dry-run` inside Claude Code to try it."
+    finally:
+        for fd in (target_fd, claude_fd, root_fd):
+            if fd is not None:
+                os.close(fd)
 
 
 def run_hub(argv: list[str]) -> int:
@@ -130,10 +211,11 @@ def run_hub(argv: list[str]) -> int:
     if args.banner_only:
         return 0
 
-    claude = shutil.which("claude")
-    if claude is None:
-        print("\nClaude Code (`claude`) is not on PATH. You can still use `relay` commands directly "
-              "or run `relay dashboard`.", file=sys.stderr)
+    try:
+        claude = providers.resolve_custom_executable("claude")
+    except ValueError:
+        print("\nClaude Code (`claude`) is not on an absolute PATH directory. You can still use "
+              "`relay` commands directly or run `relay dashboard`.", file=sys.stderr)
         return 1
 
     dash_proc = None

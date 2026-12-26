@@ -78,17 +78,34 @@ def _parse_porcelain(text: str) -> list[dict]:
     return entries
 
 
+def _has_git_filters(folder: Path) -> bool:
+    """True when git config defines any clean/smudge/process filter that
+    `git status` could execute against branch-controlled files, or when git
+    config cannot be read cleanly (fail closed)."""
+    cmd = ["git", "--no-optional-locks", "-C", str(folder),
+           "config", "--get-regexp", r"^filter\..*\.(clean|process|smudge)$"]
+    try:
+        done = subprocess.run(cmd, env=audit_ledger.git_environment(), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=GIT_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    # `git config --get-regexp` exits 1 strictly when no matching keys exist.
+    return done.returncode != 1
+
+
 def _dirty_count(folder: Path) -> int | None:
-    if not folder.is_dir():
+    if not folder.is_dir() or _has_git_filters(folder):
         return None
-    status = _run_git(folder, "status", "--porcelain")
+    status = _run_git(folder, "-c", "core.hooksPath=/dev/null", "status", "--porcelain")
     if status is None:
         return None
     return sum(1 for line in status.splitlines() if line.strip())
 
 
-def _task_by_worktree() -> dict[str, dict]:
-    """Map resolved worktree path -> latest Relay task dict from the read-only ledger."""
+def task_by_worktree() -> dict[str, dict]:
+    """Map resolved worktree path -> latest Relay task dict from the read-only ledger.
+    Called briefly while holding the ledger lock; git worktree commands run outside."""
     mapping: dict[str, dict] = {}
     try:
         conn = settings.get_db_connection()
@@ -115,14 +132,15 @@ def _task_by_worktree() -> dict[str, dict]:
     return mapping
 
 
-def worktrees() -> dict:
+def worktrees(linked: dict[str, dict] | None = None) -> dict:
     """All git worktrees across every registered Relay repository."""
     try:
         projects = registry.projects()
     except registry.RegistryError as problem:
         return {"repos": [], "problem": str(problem)}
 
-    linked = _task_by_worktree()
+    if linked is None:
+        linked = task_by_worktree()
     repos_out: list[dict] = []
     for alias, repo_path in sorted(projects.items()):
         repo_path = Path(repo_path).expanduser()
@@ -150,13 +168,11 @@ def worktrees() -> dict:
             exists = wt_path.is_dir()
             dirty = _dirty_count(wt_path) if exists and not entry["bare"] else None
             task = linked.get(resolved)
-            # Only offer a copyable cleanup command for non-main, clean, closed/unlinked worktrees.
+            # Only offer a targeted per-worktree remove command for an existing,
+            # clean, non-main, closed/unlinked worktree (never repo-wide `prune`).
             cleanup = None
-            if not is_main and (not task or task["status"] in ("completed", "abandoned")):
-                if not exists:
-                    cleanup = f"git -C {shlex.quote(str(repo_path))} worktree prune"
-                elif dirty == 0:
-                    cleanup = f"git -C {shlex.quote(str(repo_path))} worktree remove {shlex.quote(str(wt_path))}"
+            if not is_main and exists and dirty == 0 and (not task or task["status"] in ("completed", "abandoned")):
+                cleanup = f"git -C {shlex.quote(str(repo_path))} worktree remove {shlex.quote(str(wt_path))}"
             items.append({
                 "path": _home_as_tilde(wt_path),
                 "branch": printable(entry["branch"], 120) if entry["branch"] else ("detached" if entry["detached"] else "bare"),
@@ -174,10 +190,13 @@ def worktrees() -> dict:
 
 def external_sessions(config: dict | None) -> dict:
     """Optional read-only summary of recent local Claude Code sessions.
-    Disabled unless config sets `show_external_sessions: true`, and always off in demo."""
-    if os.environ.get("RELAY_DEMO") or not bool((config or {}).get("show_external_sessions", False)):
+    Disabled unless config sets boolean `show_external_sessions: true`, and always off in demo."""
+    if os.environ.get("RELAY_DEMO") or (config or {}).get("show_external_sessions") is not True:
         return {"enabled": False, "sessions": []}
-    projects_dir = Path.home() / ".claude" / "projects"
+    claude_dir = Path.home() / ".claude"
+    if claude_dir.is_symlink():
+        return {"enabled": True, "sessions": []}
+    projects_dir = claude_dir / "projects"
     if not projects_dir.is_dir() or projects_dir.is_symlink():
         return {"enabled": True, "sessions": []}
 

@@ -8,6 +8,8 @@ outputs never bloat memory or HTTP responses.
 from __future__ import annotations
 
 import os
+import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,6 +20,7 @@ import settings
 DEFAULT_STALE_OUTPUT_MINUTES = 10
 MAX_TAIL_BYTES = 32 * 1024
 LIVE_SUBDIR = "live"
+_DETACHED_TS_RE = r"\d{8}-\d{6}-\d{6}\.log"
 
 
 def _valid_stale_minutes(config: dict | None) -> int:
@@ -27,9 +30,26 @@ def _valid_stale_minutes(config: dict | None) -> int:
     return value
 
 
-def _safe_regular_file(path: Path) -> bool:
+def _no_symlinks_under(base: Path, target: Path) -> bool:
+    """True when `base` and every path component down to `target` (inclusive)
+    exists without traversing any symlink."""
     try:
-        return not path.is_symlink() and not path.parent.is_symlink() and path.is_file()
+        if base.is_symlink():
+            return False
+        rel = target.relative_to(base)
+    except ValueError:
+        return False
+    current = base
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    return True
+
+
+def _safe_regular_file(base: Path, path: Path) -> bool:
+    try:
+        return _no_symlinks_under(base, path) and path.is_file()
     except OSError:
         return False
 
@@ -40,21 +60,22 @@ def latest_log_file(task_id: str) -> Path | None:
         return None
     candidates: list[tuple[int, Path]] = []
 
-    live_dir = settings.TASKS_DIR / task_id / LIVE_SUBDIR
-    if live_dir.is_dir() and not live_dir.is_symlink():
+    task_dir = settings.TASKS_DIR / task_id
+    live_dir = task_dir / LIVE_SUBDIR
+    if _no_symlinks_under(settings.TASKS_DIR, live_dir) and live_dir.is_dir():
         try:
             for item in live_dir.glob("*.log"):
-                if _safe_regular_file(item):
+                if _safe_regular_file(settings.TASKS_DIR, item):
                     candidates.append((item.stat().st_mtime_ns, item))
         except OSError:
             pass
 
     logs_dir = settings.RELAY_HOME / "logs"
-    if logs_dir.is_dir() and not logs_dir.is_symlink():
-        prefix = f"run-{task_id}-"
+    detached_re = re.compile(rf"^run-{re.escape(task_id)}-{_DETACHED_TS_RE}$")
+    if _no_symlinks_under(settings.RELAY_HOME, logs_dir) and logs_dir.is_dir():
         try:
-            for item in logs_dir.glob(f"{prefix}*.log"):
-                if _safe_regular_file(item):
+            for item in logs_dir.iterdir():
+                if detached_re.match(item.name) and _safe_regular_file(settings.RELAY_HOME, item):
                     candidates.append((item.stat().st_mtime_ns, item))
         except OSError:
             pass
@@ -65,24 +86,79 @@ def latest_log_file(task_id: str) -> Path | None:
     return candidates[-1][1]
 
 
+def _base_for(path: Path) -> Path | None:
+    """Enclosing Relay root (`RELAY_HOME` preferred so `tasks` itself is checked)."""
+    if settings.RELAY_HOME in path.parents:
+        return settings.RELAY_HOME
+    if settings.TASKS_DIR in path.parents:
+        return settings.TASKS_DIR
+    return None
+
+
+def _open_regular_under(base: Path, target: Path) -> int | None:
+    """Open `target` under `base` for reading without following symlinks on `base`
+    or any intermediate or final component."""
+    try:
+        rel = target.relative_to(base)
+    except ValueError:
+        return None
+    if not rel.parts:
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(base, os.O_RDONLY | odir | nofollow)
+    except OSError:
+        return None
+    try:
+        for part in rel.parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | odir | nofollow, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return os.open(rel.parts[-1], os.O_RDONLY | nofollow, dir_fd=dir_fd)
+    except OSError:
+        return None
+    finally:
+        os.close(dir_fd)
+
+
 def read_log_tail(path: Path | None, max_bytes: int = MAX_TAIL_BYTES) -> tuple[str, bool, float | None]:
-    """(tail_text, truncated, mtime_epoch) for `path`, or ('', False, None)."""
-    if path is None or not _safe_regular_file(path):
+    """(tail_text, truncated, mtime_epoch) for `path`, or ('', False, None).
+    Walks every directory component with O_NOFOLLOW and verifies S_ISREG on the
+    open descriptor to avoid symlink TOCTOU races."""
+    if path is None:
+        return "", False, None
+    base = _base_for(path)
+    if base is None:
+        return "", False, None
+    fd = _open_regular_under(base, path)
+    if fd is None:
         return "", False, None
     try:
-        info = path.stat()
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return "", False, None
         size = info.st_size
         truncated = size > max_bytes
-        with open(path, "rb") as handle:
-            if truncated:
-                handle.seek(size - max_bytes)
-            raw = handle.read(max_bytes)
+        if truncated:
+            os.lseek(fd, size - max_bytes, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            part = os.read(fd, remaining)
+            if not part:
+                break
+            chunks.append(part)
+            remaining -= len(part)
+        raw = b"".join(chunks)
         text = raw.decode("utf-8", errors="replace")
         if truncated and "\n" in text:
             text = text.split("\n", 1)[1]
         return text, truncated, info.st_mtime
     except OSError:
         return "", False, None
+    finally:
+        os.close(fd)
 
 
 def live_status(task_id: str, config: dict | None = None, *,
@@ -111,15 +187,14 @@ def live_status(task_id: str, config: dict | None = None, *,
     started_dt = install_layout.parse_utc(process.started_at)
     elapsed = max(0, int((current_time - started_dt).total_seconds())) if started_dt else None
 
+    # Only judge output silence when this running invocation actually has a live
+    # log file (e.g. detached dashboard run or step live log). Foreground terminal
+    # runs have no live log, so Relay does not false-alarm them as hung.
+    idle: int | None = None
     if log_mtime is not None:
         log_dt = datetime.fromtimestamp(log_mtime, tz=timezone.utc)
-        if started_dt is not None and log_dt < started_dt:
-            # Log belongs to an earlier run; count silence from this run's start.
-            idle = elapsed
-        else:
+        if started_dt is None or log_dt >= started_dt - timedelta_grace():
             idle = max(0, int((current_time - log_dt).total_seconds()))
-    else:
-        idle = elapsed
 
     hung = bool(idle is not None and idle >= stale_minutes * 60)
     return {
@@ -136,6 +211,11 @@ def live_status(task_id: str, config: dict | None = None, *,
     }
 
 
+def timedelta_grace():
+    from datetime import timedelta
+    return timedelta(seconds=2)
+
+
 def hung_info(task_id: str, process: running.Process | None, config: dict | None = None, *,
               now: datetime | None = None) -> tuple[bool, int | None]:
     """(is_hung, idle_seconds) without reading log file bytes (fast for overview)."""
@@ -144,14 +224,23 @@ def hung_info(task_id: str, process: running.Process | None, config: dict | None
     current_time = now or datetime.now(timezone.utc)
     stale_minutes = _valid_stale_minutes(config)
     started_dt = install_layout.parse_utc(process.started_at)
-    elapsed = max(0, int((current_time - started_dt).total_seconds())) if started_dt else None
     log_path = latest_log_file(task_id)
-    idle = elapsed
-    if log_path is not None:
-        try:
-            log_dt = datetime.fromtimestamp(log_path.stat().st_mtime, tz=timezone.utc)
-            if started_dt is None or log_dt >= started_dt:
-                idle = max(0, int((current_time - log_dt).total_seconds()))
-        except OSError:
-            pass
-    return bool(idle is not None and idle >= stale_minutes * 60), idle
+    if log_path is None:
+        return False, None
+    base = _base_for(log_path)
+    fd = _open_regular_under(base, log_path) if base is not None else None
+    if fd is None:
+        return False, None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False, None
+        log_dt = datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
+    except OSError:
+        return False, None
+    finally:
+        os.close(fd)
+    if started_dt is not None and log_dt < started_dt - timedelta_grace():
+        return False, None
+    idle = max(0, int((current_time - log_dt).total_seconds()))
+    return bool(idle >= stale_minutes * 60), idle

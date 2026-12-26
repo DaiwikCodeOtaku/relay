@@ -38,9 +38,11 @@ import audit_ledger
 import dashboard_actions
 import dashboard_view
 import db
+import live_stream
 import onboarding
 import running
 import settings
+import worktrees_view
 from dashboard_actions import BadRequest
 from read_api import (
     ERROR_BAD_REQUEST, ERROR_FORBIDDEN, ERROR_INTERNAL, ERROR_LEDGER_UNAVAILABLE, ERROR_NOT_FOUND,
@@ -174,7 +176,19 @@ class Overview:
                             if task["state"] not in (dashboard_view.DONE, dashboard_view.ABANDONED)]
             # Nor does a commit in a checkout, which can put an approval out of date.
             watched += [log for log in map(_commit_log, dashboard_view.open_checkouts().values()) if log]
-            ages = any(task["state"] == dashboard_view.HANDED_OUT for task in document["tasks"])
+            # Nor does a running role's live log, which drives the hung-process badge.
+            has_running = False
+            for task in document["tasks"]:
+                if task["state"] == dashboard_view.RUNNING:
+                    has_running = True
+                    watched.append(settings.TASKS_DIR / task["id"] / live_stream.LIVE_SUBDIR)
+                    live_log = live_stream.latest_log_file(task["id"])
+                    if live_log is not None:
+                        watched.append(live_log)
+            if has_running:
+                watched.append(settings.RELAY_HOME / "logs")
+            ages = any(task["state"] in (dashboard_view.HANDED_OUT, dashboard_view.RUNNING)
+                       for task in document["tasks"])
             self.answer = document
             # What is watched has changed: there is no stamp from before to hold, so look once more.
             self.stamp = before if (watched, ages) == (self.watched, self.ages) else None
@@ -209,7 +223,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/activity":
             self._send_document(*read(dashboard_view.activity))
         elif path == "/api/worktrees":
-            self._send_document(*read(lambda: dashboard_view.worktrees(config)))
+            # Read linked tasks briefly under the ledger lock, then run git
+            # worktree inspection outside the lock so slow repos never stall other reads.
+            status, linked = read(worktrees_view.task_by_worktree)
+            if status != HTTPStatus.OK:
+                self._send_document(status, linked)
+            else:
+                self._send_document(HTTPStatus.OK, dashboard_view.worktrees(config, linked=linked))
         elif path == "/api/health":
             self._send_document(*read(dashboard_view.health))
         elif path == "/api/settings":

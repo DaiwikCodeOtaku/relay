@@ -728,10 +728,10 @@ def live(task_id: str, config: dict) -> dict:
     return live_stream.live_status(task_id, config, process=_live().get(task_id))
 
 
-def worktrees(config: dict) -> dict:
+def worktrees(config: dict, linked: dict | None = None) -> dict:
     """Registered repo worktrees and (if opted in) external sessions."""
     return {
-        **worktrees_view.worktrees(),
+        **worktrees_view.worktrees(linked=linked),
         "external_sessions": worktrees_view.external_sessions(config),
     }
 
