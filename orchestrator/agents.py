@@ -526,6 +526,7 @@ def role_invocation(phase: str, agent_name: str, prompt: str, launch: LaunchSett
                     cwd: str | None = None, task_id: str | None = None) -> providers.PreparedInvocation:
     """Build the provider command and I/O plan for `phase` under --auto."""
     if launch.provider == providers.DEFAULT_PROVIDER:
+        providers.resolve_artifact_path(prompt, task_id, strict_symlink=True)
         return providers.PreparedInvocation(
             provider=providers.DEFAULT_PROVIDER,
             command=claude_command(agent_name, prompt, launch),

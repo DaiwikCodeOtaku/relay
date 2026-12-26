@@ -149,8 +149,12 @@ def _verdict_in(path: Path) -> str | None:
 
 def prepare_holding_file(task_id: str, reviewer_step: int) -> Path:
     """An empty place for the report: the holding folder made, and any
-    file a stopped earlier run left under the same name removed."""
-    path = settings.TASKS_DIR / task_id / holding_name(reviewer_step)
+    file a stopped earlier run left under the same name removed. Refuses
+    symlinks on the holding folder or file so cleanup can never follow a link."""
+    task_dir = settings.TASKS_DIR / task_id
+    path = task_dir / holding_name(reviewer_step)
+    if task_dir.is_symlink() or path.parent.is_symlink() or path.is_symlink():
+        raise OSError(f"refusing symlink holding path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
     return path

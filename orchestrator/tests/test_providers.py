@@ -317,10 +317,11 @@ def test_end_to_end_codex_and_grok_parallel_and_ledger_provenance(
         settings.close_ledger()
 
 
-def test_failed_non_claude_provider_names_that_provider(isolated_tasks, monkeypatch, capsys):
+def test_failed_non_claude_provider_names_that_provider(isolated_tasks, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(agents, "run_role", lambda *a, **kw: agents.RoleRun(2, False, 1))
     config = {"keep_awake_seconds": 0, "roles": {"reviewer": {"provider": "codex"}}}
-    code = agents.invoke_agent("reviewer", TASK, _prompt_with_artifact(isolated_tasks), config, auto=True)
+    code = agents.invoke_agent("reviewer", TASK, _prompt_with_artifact(isolated_tasks), config,
+                               auto=True, cwd=str(tmp_path))
     assert code == 1
     out = capsys.readouterr().out
     assert "provider: codex, sandbox: read-only" in out

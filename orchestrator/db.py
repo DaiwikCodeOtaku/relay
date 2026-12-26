@@ -1211,9 +1211,9 @@ def _step_duration_seconds(conn: sqlite3.Connection, task_id: str, step: int,
 
 def report_text(path: Path) -> str | None:
     """A report file's text, or None when there is no regular file at
-    `path` (none, a folder, a named pipe) or its bytes are not UTF-8. A
-    report Relay cannot read has no verdict, as one with no frontmatter."""
-    if not path.is_file():
+    `path` (none, a symlink, a folder, a named pipe) or its bytes are not
+    UTF-8. A report Relay cannot read has no verdict, as one with no frontmatter."""
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
         return None
     try:
         return path.read_text(encoding="utf-8")

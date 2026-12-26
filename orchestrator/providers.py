@@ -256,6 +256,25 @@ def finalize_captured_artifact(artifact_path: Path | None, stdout_text: str | No
     return write_artifact_atomically(artifact_path, cleaned)
 
 
+def _codex_branch_config_in(check_root: Path) -> Path | None:
+    """Return a branch-local `.codex` path if one exists at `check_root` or in
+    any ancestor up to (and including) the enclosing git checkout root. Never
+    walks above the git root into the owner's parent workspace folder."""
+    stop_at = check_root
+    for ancestor in (check_root, *check_root.parents):
+        if (ancestor / ".git").exists():
+            stop_at = ancestor
+            break
+    current = check_root
+    while True:
+        codex_dir = current / ".codex"
+        if codex_dir.exists() or codex_dir.is_symlink():
+            return codex_dir
+        if current == stop_at or current.parent == current:
+            return None
+        current = current.parent
+
+
 def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
                      cwd: str | None = None, task_id: str | None = None,
                      artifact_path: Path | None = None) -> PreparedInvocation:
@@ -278,13 +297,13 @@ def build_invocation(phase: str, agent_name: str, full_prompt: str, launch, *,
         return PreparedInvocation(provider="claude", command=command, sandbox=sandbox)
 
     if provider == "codex":
-        if cwd:
-            codex_dir = Path(cwd) / ".codex"
-            if codex_dir.exists() or codex_dir.is_symlink():
-                raise OSError(
-                    f"refusing to launch codex in {cwd}: branch-local .codex/ "
-                    "could inject configuration or instructions into the review"
-                )
+        check_root = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+        branch_codex = _codex_branch_config_in(check_root)
+        if branch_codex is not None:
+            raise OSError(
+                f"refusing to launch codex in {check_root}: branch-local {branch_codex} "
+                "could inject configuration or instructions into the review"
+            )
         read_only = sandbox == "read-only"
         prompt_text = _compose_non_claude_prompt(
             phase, full_prompt, include_role_body=True,
