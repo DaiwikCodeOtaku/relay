@@ -33,11 +33,18 @@ def _home_as_tilde(path: Path | str) -> str:
     return "~" + text[len(home):] if text == home or text.startswith(home + os.sep) else text
 
 
+def _git_env() -> dict[str, str]:
+    """Isolated git environment that ignores system (/etc/gitconfig) and global
+    (~/.gitconfig) config so host-level filters such as Git LFS never execute
+    during read-only inspection or mask clean worktrees."""
+    return {**audit_ledger.git_environment(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+
 def _run_git(folder: Path, *args: str) -> str | None:
     cmd = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false",
            "-C", str(folder), *args]
     try:
-        done = subprocess.run(cmd, env=audit_ledger.git_environment(), stdin=subprocess.DEVNULL,
+        done = subprocess.run(cmd, env=_git_env(), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               timeout=GIT_TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
@@ -86,7 +93,7 @@ def _has_git_filters(folder: Path) -> bool:
     cmd = ["git", "--no-optional-locks", "-C", str(folder),
            "config", "--get-regexp", r"^filter\..*\.(clean|process|smudge)$"]
     try:
-        done = subprocess.run(cmd, env=audit_ledger.git_environment(), stdin=subprocess.DEVNULL,
+        done = subprocess.run(cmd, env=_git_env(), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               timeout=GIT_TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired):

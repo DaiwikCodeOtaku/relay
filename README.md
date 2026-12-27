@@ -235,7 +235,7 @@ What Relay enforces in code (details in [`docs/security.md`](docs/security.md)):
 - **Trusted base config.** `checks`, `risk_paths`, `practices`, and test harness definitions are always read from the pinned `base` commit, never from the untrusted feature branch.
 - **Filesystem & git hardening.** Report, live-log, setup-command, and external-session reads walk directory descriptors with `O_NOFOLLOW` + `O_NONBLOCK` + `S_ISREG` checks. Worktree status skips `git status` (fail-closed) when clean/smudge/process filters are configured and passes `--ignore-submodules=all` and `core.fsmonitor=false`.
 - **Provider provenance.** Every step logs its `provider`, `model`, and enforced `sandbox` in the ledger; non-Claude providers always receive `RELAY_SESSION` so agent-run commands are never misrecorded as human approvals.
-- **Versioned installs & 1-step rollback.** `./setup.sh` installs each release into its own directory and switches a symlink atomically; active runs finish on the version they started with, and `relay rollback` reverts immediately.
+- **Versioned installs & 1-step rollback.** `./setup.sh` installs each release into its own directory and switches a symlink atomically; active runs finish on the version they started with, `relay versions` lists kept versions, and `relay rollback` reverts immediately.
 
 ## REMOTE GATES
 

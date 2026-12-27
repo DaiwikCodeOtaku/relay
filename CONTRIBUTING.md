@@ -31,6 +31,9 @@ Each module in the first table imports only from the modules above it and from t
 | Module | What it holds |
 | --- | --- |
 | `settings.py` | Paths, the phase and verdict vocabulary, config, the repo registry, the ledger connection |
+| `providers.py` | Multi-model provider adapters (`claude`, `codex`, `agy`, `grok`, `custom`), sandbox rules, and binary resolution |
+| `live_stream.py` | Symlink-safe live run log tailing and hung-process detection bound to active process records |
+| `worktrees_view.py` | Read-only git worktree inspection across registered repos and opt-in external session summaries |
 | `run_state.py` | Loading and saving a task's state, reading artifacts, retry counts, consistency checks |
 | `arbiter.py` | The Arbiter's plumbing: which report calls it, what its ruling must say for Relay to act on it, and the count of review loops |
 | `sizing.py` | A task's size (fix, feature, project) and whether it is risky, from its brief's frontmatter, and the raise a Reviewer's or Arbiter's report may make; how much of the chain it gets |
@@ -44,6 +47,7 @@ Each module in the first table imports only from the modules above it and from t
 | `owner_notes.py` | What the owner said at a gate or at any time, read back and turned into the paragraph every later agent is given |
 | `arbiter_record.py` | What Relay hands the Arbiter, the words it hands on after a ruling, and the rulings and accepted follow-ups read back from the ledger |
 | `read_api.py` | The JSON read model: task, latest step, gate |
+| `hub_cli.py` | Optional `relay hub` banner, fleet status, coordinator launcher, and `/relay-setup` installer |
 | `board_view.py` | A gate's words, built from the read model and the report files: a task's one-line state, the headline, the ask and the findings |
 | `gate_card.py` | The phone's text: what waits on you, one gate's card with named choices, a report by name |
 | `commands.py` | Every `relay` command |

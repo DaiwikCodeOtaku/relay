@@ -15,8 +15,8 @@ import pytest
 ORCHESTRATOR = Path(__file__).resolve().parent.parent
 
 # Lowest layer first. A module may import only from modules before it.
-LAYERS = ["settings", "registry", "doctor", "timing", "sizing", "proto", "run_state", "base_trust", "arbiter", "finding_origin", "routing", "role_context", "practices", "agents",
-          "parallel_gates", "recorded_runs", "risk_record", "owner_notes", "arbiter_record", "read_api", "board_view",
+LAYERS = ["settings", "providers", "live_stream", "registry", "worktrees_view", "doctor", "timing", "sizing", "proto", "run_state", "base_trust", "arbiter", "finding_origin", "routing", "role_context", "practices", "agents",
+          "parallel_gates", "recorded_runs", "risk_record", "owner_notes", "arbiter_record", "read_api", "hub_cli", "board_view",
           "gate_card", "audit", "commands", "resume", "onboarding", "dashboard_view", "dashboard_actions", "dashboard_server", "relay"]
 # These load without any of the layered modules.
 STANDALONE = ["db", "migrate_legacy", "evidence", "project_profile", "awake", "markdown_blocks", "printable",
