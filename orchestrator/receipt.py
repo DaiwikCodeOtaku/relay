@@ -9,6 +9,7 @@ from pathlib import Path
 
 import audit_ledger
 import db
+import release_record
 from printable import printable
 
 
@@ -44,8 +45,11 @@ def build(conn, task_id):
     change = conn.execute("SELECT * FROM v_change_audit WHERE task_id=?", (task_id,)).fetchone()
     if change is None:
         raise ValueError(f"Unknown task: {task_id}")
+    status = conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0]
+    close = release_record.closes(conn, {task_id: status})[task_id]
     return {
         "schema_version": 1, "title": "PR Governance Receipt", "change": dict(change),
+        "status": close.status, "close": close.as_record(),
         "chain": audit_ledger.verify(conn),
         "signoffs": approvals(conn, task_id),
         "steps": rows(conn, """SELECT step, phase, verdict, artifact_filename, content_hash, head_sha, actor
@@ -66,6 +70,10 @@ def words(value):
 def markdown(data):
     change = data["change"]
     lines = ["# PR Governance Receipt", "", f"Task: {words(change['task_id'])}", ""]
+    lines.append(f"- status: {words(data['close']['words'] if data['close'] else data['status'])}")
+    if data["close"] and data["close"]["reason"]:
+        lines.append(f"- reason: {words(data['close']['reason'])}")
+    lines.extend(f"- missing: {words(line)}" for line in (data["close"] or {}).get("missing", []))
     for field in ("repo", "pr_number", "pr_url", "merge_sha", "merged_at", "deployed_sha",
                   "deployed_at", "head_sha", "test_sha", "test_outcome"):
         lines.append(f"- {field}: {words(change[field])}")

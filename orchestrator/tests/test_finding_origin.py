@@ -30,6 +30,7 @@ import settings
 from tests.arbiter_fixtures import (
     events_of, finish_arbiter, latest_step, passing_runs, stand_at_the_gate,
 )
+from tests.git_fixtures import give_a_checkout
 from tests.rounds_fixtures import automatic_rounds, files_backend_task_in_review
 from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 
@@ -105,6 +106,8 @@ def start(task_id: str, config: dict, brief: str = "# Brief\n", deploy: str = "n
     task_dir.mkdir(parents=True)
     (task_dir / "brief.md").write_text(brief)
     assert commands.cmd_start(task_id, auto=False, config=config) == 0
+    if settings._sqlite_enabled(config):
+        give_a_checkout(task_id, config)
     for verdict, extra in (("ready-for-architect", ""), ("ready-for-builder", f"deploy: {deploy}\n"),
                            ("ready-for-review", "")):
         finish_step(task_id, config, verdict, extra)
@@ -416,6 +419,10 @@ def test_security_after_a_rerouted_tester_pass_never_reruns_the_tester(config):
     next_("t", config)
     finish_step("t", config, "secure")
     next_("t", config)
+    # The highs are still the owner's to accept, whatever their origin.
+    gate = gate_of("t", config)
+    assert (gate["state"], gate["kind"], gate["next_phase"]) == ("waiting_on_owner", "approval", "done")
+    assert commands.cmd_override("t", "done", config) == 0
     assert status_of("t", config)["task"]["status"] == "completed"
     assert phases("t", config).count("tester") == 1
 
@@ -462,7 +469,8 @@ def _unread_reports(phase: str, step: int, verdict: str) -> dict:
         "an unclosed fence": tagged + "\n```\nunclosed\n",
         "an all 4-column table": rated_text(phase, step, verdict, [("high", None, "Old row.")])
         + "\nPre-existing on main.\n",
-        "the long-style report": (FIXTURES / "tester-untagged-long-style.md").read_text(),
+        "the long-style report": (FIXTURES / "tester-untagged-long-style.md").read_text()
+        .replace("commit: 0456def\n", "", 1),  # no commit of this task's: that alone would stop it
     }
 
 

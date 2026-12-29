@@ -5,11 +5,11 @@ import evidence
 import practices
 import project_profile
 import pytest
-from tests.git_fixtures import commit_all, commit_of, git, repo, write_profile  # noqa: F401  (repo is a fixture)
+from tests.git_fixtures import PASSES, commit_all, commit_of, git, repo, write_profile  # noqa: F401  (repo is a fixture)
 
 
 def with_checks(folder, *checks):
-    write_profile(folder, "true", "checks:\n" + "".join(f"  - name: {name}\n    run: {run!r}\n" for name, run in checks))
+    write_profile(folder, PASSES, "checks:\n" + "".join(f"  - name: {name}\n    run: {run!r}\n" for name, run in checks))
     commit_all(folder, "checks")
     git(folder, "switch", "-qc", "task")
     (folder / "work.txt").write_text("work\n")
@@ -36,7 +36,7 @@ class TestChecks:
 
     def test_a_branch_cannot_drop_a_check(self, repo, tmp_path):
         base = with_checks(repo, ("lint", "exit 1"))
-        write_profile(repo, "true")
+        write_profile(repo, PASSES)
         commit_all(repo, "no more lint")
         assert run(repo, tmp_path, base).outcome == "failed"
 
@@ -52,7 +52,7 @@ class TestChecks:
 
     def test_a_list_the_base_got_wrong_is_never_silently_off(self, repo, tmp_path):
         base = with_checks(repo, ("Type Check", "true"))
-        write_profile(repo, "true")
+        write_profile(repo, PASSES)
         commit_all(repo, "fix the profile")
         assert "list of checks is not valid" in run(repo, tmp_path, base).harness_unchecked
 
@@ -60,8 +60,6 @@ class TestChecks:
         assert "'format'" in run(repo, tmp_path, with_checks(repo, ("format", "echo x > left.txt"))).reason
 
     def test_with_no_checks_the_record_is_what_it_always_was(self, repo, tmp_path):
-        write_profile(repo, "true")
-        commit_all(repo)
         assert "checks" not in run(repo, tmp_path, None).to_record()
 
     @pytest.mark.parametrize("checks", [[], {}, "lint", [{"name": "lint"}], [{"name": "../x", "run": "true"}],
@@ -145,7 +143,8 @@ else:
     verdict = "changes_requested" if "FIXME" in code.read_text() else "approved"
 out = re.search(r"Write your handoff artifact to (\S.*\.md)\.", prompt).group(1)
 task, step = re.search(r"task_id: (\S+)", prompt).group(1), re.search(r"\nstep: (\d+)", prompt).group(1)
-pathlib.Path(out).write_text(f"---\ntask_id: {task}\nphase: {role}\nstep: {step}\ndate: 2026-01-01\nverdict: {verdict}\n---\n# Report\n")
+pathlib.Path(out).write_text(f"---\ntask_id: {task}\nphase: {role}\nstep: {step}\ndate: 2026-01-01\nverdict: {verdict}\n---\n# Report\n"
+    + ("\n## Rated findings\n\nNone.\n" if verdict == "approved" else ""))
 """
 
 

@@ -16,7 +16,8 @@ import commands
 import db
 import read_api
 import settings
-from tests.git_fixtures import build_in, commit_all, git, write_profile
+from tests.git_fixtures import PASSES, build_in, commit_all, git, give_a_checkout, write_profile
+from tests.report_fixtures import findings_for
 from tests.walk_fixtures import events_of_type
 
 
@@ -41,7 +42,7 @@ def worktree(tmp_path) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
-    write_profile(repo, "true")
+    write_profile(repo, PASSES)
     commit_all(repo, "start")
     git(repo, "switch", "-q", "-c", "task")
     return repo
@@ -63,6 +64,8 @@ def start(task_id: str, config: dict, worktree: Path | None, size: str = "fix",
     assert commands.cmd_start(task_id, auto=False, config=config) == 0
     if worktree is not None:
         build_in(task_id, config, worktree)
+    else:
+        give_a_checkout(task_id, config)
 
 
 def report(task_id: str, config: dict, verdict: str, **fields) -> None:
@@ -71,7 +74,7 @@ def report(task_id: str, config: dict, verdict: str, **fields) -> None:
     frontmatter = {"task_id": task_id, "phase": latest["phase"], "step": latest["step"],
                    "verdict": verdict, **fields}
     (settings.TASKS_DIR / task_id / latest["artifact"]).write_text(
-        "---\n" + yaml.safe_dump(frontmatter, sort_keys=False) + "---\n\nBody.\n")
+        "---\n" + yaml.safe_dump(frontmatter, sort_keys=False) + "---\n\nBody.\n" + findings_for(verdict))
 
 
 def next_(task_id: str, config: dict, auto: bool = False) -> None:

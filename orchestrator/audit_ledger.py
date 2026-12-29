@@ -140,8 +140,20 @@ def current_head(path):
     return head if head and FULL_SHA.fullmatch(head) else None
 
 
+def nothing_uncommitted(path):
+    """True only when git says the checkout has no changed and no new file.
+    A git that fails, or takes too long, is no answer, so it is False."""
+    try:
+        result = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=path,
+                                env=git_environment(), capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and not result.stdout.strip()
+
+
 # What each tool sets in the shells it opens. RELAY_SESSION names any other tool.
-AGENT_SESSION_VARIABLES = (("CLAUDECODE", "Claude Code"), ("CODEX_THREAD_ID", "Codex"), ("CODEX_SANDBOX", "Codex"))
+AGENT_SESSION_VARIABLES = (("CLAUDECODE", "Claude Code"), ("CODEX_THREAD_ID", "Codex"), ("CODEX_SANDBOX", "Codex"),
+                           ("GEMINI_CLI", "Gemini CLI"), ("CURSOR_AGENT", "Cursor"))
 
 
 def agent_session(env=None):

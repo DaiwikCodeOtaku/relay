@@ -164,8 +164,8 @@ def sized_events(task_id: str) -> list[dict]:
 
 def read_sizing(task_id: str, config: dict | None = None) -> Sizing:
     """The sizing a task routes on: the latest one recorded (at its start,
-    or a later change) when there is one, else what its brief says (a task
-    started before sizing was recorded). On the files backend, the brief's
+    or a later change) when there is one, else what its brief says, as a
+    risky task (one that was imported, or started before sizing was recorded). On the files backend, the brief's
     sizing with the raises its Reviewer and Arbiter reports gave."""
     if config is not None and settings._sqlite_enabled(config):
         events = sized_events(task_id)
@@ -174,7 +174,9 @@ def read_sizing(task_id: str, config: dict | None = None) -> Sizing:
                 return sizing_of_event(events[-1])
             except ValueError as problem:
                 return _full_chain(str(problem))
-        return read_brief_sizing(task_id)
+        # Whoever can write in the task's folder can change its brief, so with
+        # nothing recorded it cannot say that the task is not risky.
+        return replace(read_brief_sizing(task_id), risky=True)
     return _folded(read_brief_sizing(task_id), task_id)
 
 

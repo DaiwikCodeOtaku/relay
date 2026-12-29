@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import commands
+import read_api
 import settings
 from tests.arbiter_fixtures import finish_arbiter, passing_runs, stand_at_the_gate
 from tests.rounds_fixtures import (
@@ -74,13 +75,15 @@ def test_the_handover_lists_every_report_in_step_order_with_its_round(config, ca
         "The calls open here: move-on, targeted-round, re-plan, escalate.",
         f"The report you rule on: step 9, reviewer (changes_requested): {path('t', '09-reviewer.md')}"]
     lines = section_of(prompt, STEP_ORDER)
-    assert lines[0] == (f"- Step 3, round 0 starts at a commit not recorded, ends at commit c003: "
+    built = [run["commit"][:12] for run in read_api.status_payload("t", config)["test_runs"]]
+    assert len(set(built)) == 3
+    assert lines[0] == (f"- Step 3, round 0 starts at the base (main), ends at commit {built[0]}: "
                         f"{path('t', '03-builder.md')}")
     expected_in_order = [
         "- Step 3, round 0 starts",
-        "- After step 3, Relay's test run: Tests passed at c003",
+        f"- After step 3, Relay's test run: Tests passed at {built[0]}",
         f"- Step 4, round 0, reviewer (changes_requested): {path('t', '04-reviewer.md')}",
-        "- Step 5, round 1 starts at commit c003, ends at commit c005",
+        f"- Step 5, round 1 starts at commit {built[0]}, ends at commit {built[1]}",
         "- After step 5, Relay's test run",
         # Left while the Reviewer of step 6 ran, so listed with that step.
         f"- Step 6, round 1, reviewer (approved_with_warnings): {path('t', '06-reviewer.md')}",
@@ -88,7 +91,7 @@ def test_the_handover_lists_every_report_in_step_order_with_its_round(config, ca
         "    Keep the public API.",
         f"- Step 7, the Arbiter (escalate, warning): {path('t', '07-arbiter.md')}",
         "    Its reason, in the Arbiter's words: The owner must choose.",
-        "- Step 8, round 2 starts at commit c005, ends at commit c008",
+        f"- Step 8, round 2 starts at commit {built[1]}, ends at commit {built[2]}",
         f"- Step 9, round 2, reviewer (changes_requested): {path('t', '09-reviewer.md')}",
     ]
     found = [next(index for index, line in enumerate(lines) if line.startswith(expected))
@@ -98,8 +101,8 @@ def test_the_handover_lists_every_report_in_step_order_with_its_round(config, ca
     # its time: after the step it started (the test's steps share a second,
     # so which later step it lands beside is not asserted).
     sent_back = lines.index(next(line for line in lines if line.startswith("- The owner (sent_back")))
-    assert sent_back > found[expected_in_order.index("- Step 8, round 2 starts at commit c005, "
-                                                     "ends at commit c008")]
+    assert sent_back > found[expected_in_order.index(f"- Step 8, round 2 starts at commit {built[1]}, "
+                                                     f"ends at commit {built[2]}")]
     assert lines[sent_back + 1] == "    Fix the second warning."
 
 
@@ -254,7 +257,7 @@ def test_the_owners_own_acceptances_keep_their_heading_apart_from_the_arbiters(c
     task_at("t", config, UP_TO_REVIEW)
     finish_step("t", config, "approved_with_warnings")
     report = settings.TASKS_DIR / "t" / "04-reviewer.md"
-    report.write_text(report.read_text().replace(
+    report.write_text(report.read_text().split("\n## ")[0].replace(
         "Body.\n", "Summary line: one warning.\n\n## Rated findings\n\n"
         "| # | Severity | Finding | Place |\n| --- | --- | --- | --- |\n"
         "| 1 | low | A comment says more than the code. | web/export.py:1 |\n\n## Findings\n"))
@@ -282,7 +285,11 @@ def test_no_arbiter_text_names_a_project(config, capsys):
         finish_step(task_id, config, "approved_with_warnings")
         prompt = next_prompt(task_id, config, capsys)
         handover = prompt.split("## The situation", 1)[1]
-        prompts[task_id] = handover.replace(str(settings.TASKS_DIR / task_id), "<folder>")
+        for number, run in enumerate(read_api.status_payload(task_id, config)["test_runs"]):
+            handover = handover.replace(run["commit"][:12], f"<commit {number}>")
+        checkout = read_api.status_payload(task_id, config)["task"]["worktree_path"]
+        prompts[task_id] = handover.replace(checkout, "<checkout>").replace(
+            str(settings.TASKS_DIR / task_id), "<folder>")
     first, second = prompts.values()
     assert first == second
     assert "planted" not in first

@@ -21,8 +21,8 @@ from tests.walk_fixtures import UP_TO_BUILD, config, finish_step, task_in_repo  
 UNCHECKED_HIGH = "Security's latest report holds a high, and Security has not run since the fix"
 
 
-def finish(task_id: str, config: dict, verdict: str) -> None:
-    finish_step(task_id, config, verdict)
+def finish(task_id: str, config: dict, verdict: str, extra_frontmatter: str = "") -> None:
+    finish_step(task_id, config, verdict, extra_frontmatter)
     assert commands.cmd_next(task_id, auto=False, config=config) == 0
 
 
@@ -46,17 +46,20 @@ def on_a_branch_with_a_new_test(repo: Path, name: str) -> None:
 
 
 def concerns_at_the_tester_after_the_runner_changed(task_id: str, config: dict, repo: Path) -> None:
-    """Build and review, then the branch changes the test runner and the
-    Tester reports pass_with_concerns: Relay's run passes with a changed
-    harness, and the Arbiter is called."""
+    """The branch changes the test runner. Every role passes that commit,
+    each reached by an override that accepts nothing, and then the Tester
+    reports pass_with_concerns on it: Relay's run passes with a changed
+    harness nobody has accepted, and the Arbiter is called."""
     task_in_repo(task_id, config, repo, UP_TO_BUILD)
     on_a_branch_with_a_new_test(repo, "test_b")
-    finish(task_id, config, "ready-for-review")
-    finish(task_id, config, "approved")
     runner = repo / "runner.py"
     runner.write_text(runner.read_text() + "\n# changed\n")
     commit_all(repo, "change the runner")
-    finish(task_id, config, "pass_with_concerns")
+    finish(task_id, config, "ready-for-review")
+    for role, verdict in (("security", "secure"), ("reviewer", "approved"), ("tester", "pass_with_concerns")):
+        assert commands.cmd_override(task_id, role, config) == 0
+        finish(task_id, config, verdict)
+    assert acceptances(task_id) == []
     assert latest_step(task_id, config)["phase"] == "arbiter"
 
 
@@ -105,28 +108,29 @@ def test_an_escalation_after_an_unchecked_fix_of_a_security_high_then_a_walk_to_
 
 def test_a_move_on_past_a_tester_warning_whose_run_changed_the_harness_stops_for_approval(
         config, cases_repo, capsys):
-    """The runner changes after the build. Relay's run at the Tester's
+    """The Tester changes the runner and says so. Relay's run at the Tester's
     pass_with_concerns sees it, and the Arbiter's move-on stops at the
-    approval gate naming the harness file; approving goes on to Security."""
+    approval gate naming the harness file; approving goes on to the
+    Reviewer, who has not seen the Tester's commit."""
     task_in_repo("h", config, cases_repo, UP_TO_BUILD)
     on_a_branch_with_a_new_test(cases_repo, "test_b")
     finish("h", config, "ready-for-review")
     finish("h", config, "approved")
     runner = cases_repo / "runner.py"
     runner.write_text(runner.read_text() + "\n# changed\n")
-    commit_all(cases_repo, "change the runner")
-    finish("h", config, "pass_with_concerns")
+    changed = commit_all(cases_repo, "change the runner")
+    finish("h", config, "pass_with_concerns", f"commit: {changed}\n")
     assert latest_step("h", config)["phase"] == "arbiter"
     capsys.readouterr()
     rule("h", config, "move-on")
     out = capsys.readouterr().out
     assert runs("h", config)[-1]["harness_changed"] == ["runner.py"]
     gate = gate_of("h", config)
-    assert (gate["kind"], gate["next_phase"]) == ("approval", "security")
+    assert (gate["kind"], gate["next_phase"]) == ("approval", "reviewer")
     assert latest_step("h", config)["phase"] == "arbiter"
     assert "This task changed how the repo is tested." in out and "runner.py" in out
-    assert commands.cmd_override("h", "security", config) == 0
-    assert latest_step("h", config)["phase"] == "security"
+    assert commands.cmd_override("h", "reviewer", config) == 0
+    assert latest_step("h", config)["phase"] == "reviewer"
 
 
 def test_an_escalation_close_past_a_changed_harness_names_it_and_recommends_nothing(

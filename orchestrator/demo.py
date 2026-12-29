@@ -68,6 +68,17 @@ class Workspace:
                              f"{done.stdout}{done.stderr}")
         return done.stdout + (done.stderr if done.returncode else "")
 
+    def abort(self, task_id: str) -> None:
+        """End one of the demo's own tasks. `relay abort` is for the owner
+        alone, and the demo is a script, so it uses the step below that
+        check, on its own throwaway ledger."""
+        code = ("import sys, settings, run_state, commands; config = settings.load_config(); "
+                "sys.exit(commands.abort_task(sys.argv[1], run_state.load_run_state(sys.argv[1], config), config))")
+        done = subprocess.run([sys.executable, "-c", code, task_id], env={**self.env, "PYTHONPATH": str(ORCHESTRATOR)},
+                              cwd=self.root, capture_output=True, text=True)
+        if done.returncode:
+            raise DemoFailed(f"ending {task_id} failed:\n{done.stdout}{done.stderr}")
+
     def git(self, repo: Path, *arguments: str) -> None:
         subprocess.run(["git", "-C", str(repo), *arguments], env=self.env, check=True, capture_output=True)
 
@@ -133,6 +144,7 @@ def walk_through(demo: Workspace) -> None:
     outcomes = [run["outcome"] for run in status["test_runs"]]
     _expect(outcomes == ["failed", "passed"], f"a failed run and then a passing one, not {outcomes}")
     _expect(status["task"]["status"] == "completed", "the task to be completed")
+    _expect(status["task"]["verified"] is True, "the task to be closed as verified")
     _expect(runs[1]["commit"] != runs[2]["commit"], "the second run at a new commit")
     _say("\n   The Builder said its tests passed. Relay ran them, saw they did not, and sent it back.\n")
 
@@ -174,7 +186,7 @@ def _play(demo: Workspace, task: dict) -> None:
     demo.relay("run", task["id"], may_fail=True)
     for then in task.get("then", ()):
         if then == "abort":
-            demo.relay("abort", task["id"])
+            demo.abort(task["id"])
             continue
         gate, step = (lambda status: (status["gate"], status["latest_step"]))(demo.status(task["id"]))
         demo.relay("decide", task["id"], then, "--step", str(step["step"]), "--gate", gate["kind"])
@@ -209,7 +221,9 @@ def show_dashboard(demo: Workspace, port: int, no_open: bool) -> int:
     try:
         arguments = ["dashboard", "--port", str(port)] + (["--no-open"] if no_open else [])
         return subprocess.run([sys.executable, str(ORCHESTRATOR / "relay.py"), *arguments],
-                              env={**demo.env, "RELAY_DEMO": "1"}, cwd=demo.root).returncode
+                              # A choice made on the page is the person's who makes it, not the demo's.
+                              env={**{name: value for name, value in demo.env.items() if name != "RELAY_SESSION"},
+                                   "RELAY_DEMO": "1"}, cwd=demo.root).returncode
     except KeyboardInterrupt:
         return 0
     finally:

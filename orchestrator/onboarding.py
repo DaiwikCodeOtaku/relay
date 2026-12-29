@@ -86,7 +86,7 @@ def _python_tests(repo: Path) -> Guess | None:
 def guess_test_command(repo: Path) -> Guess | None:
     """The project's test command, from the files at its top. A guess the
     owner is shown and can replace. Nothing is run to find it."""
-    for name, command in (("Cargo.toml", "cargo test"), ("go.mod", "go test ./..."),
+    for name, command in (("Cargo.toml", "cargo test"), ("go.mod", "go test -v ./..."),
                           ("Package.swift", "swift test"), ("mix.exs", "mix test"),
                           ("deno.json", "deno test")):
         if (repo / name).exists():
@@ -206,11 +206,26 @@ def _write_profile(repo: Path, given: str | None, interactive: bool) -> str | No
         if not ignored.exists():
             _new_file(ignored, f"{Path(TEST_REPORT).name}\n")
     _new_file(path, profile_text(command, TEST_REPORT if counted else None))
-    print(f"  Profile:  wrote {PROFILE} with the test command `{command}`")
+    print(f"  Profile:  wrote {PROFILE} with the test command `{command}`. Relay has not run it, so it is not "
+          f"proven yet.")
     if not counted:
-        print("            Name a test_report in it as well and Relay notices when fewer tests run than before "
-              "(docs/profile.md).")
+        print("            Relay must see how many tests ran. Name a test_report in it, or keep a command whose "
+              "summary Relay can read (docs/profile.md).")
     return None
+
+
+def draft_profile(folder: Path) -> None:
+    """After `relay register`: the profile `relay init` would write, where
+    the repo has none. It asks nothing, runs nothing and replaces nothing."""
+    if (folder / PROFILE).exists():
+        print(f"  Profile:  {PROFILE} is already there. Left as it is.")
+        return
+    problem = _write_profile(folder, None, interactive=False)
+    if problem:
+        print(f"  No profile was written: {problem}.")
+        print("  Until it has a test command, tasks here cannot finish as verified.")
+        return
+    print(f"  Check the test command in {PROFILE}, then commit it.")
 
 
 def cmd_init(folder: Path, alias: str | None, test_command: str | None, interactive: bool) -> int:

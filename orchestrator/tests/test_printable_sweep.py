@@ -21,6 +21,7 @@ import awake
 import commands
 import run_state
 import settings
+from tests.report_fixtures import findings_for
 from tests.walk_fixtures import config, files_config, start_on_files  # noqa: F401  (fixtures)
 
 # What a report writes, and what printable() makes of it.
@@ -242,7 +243,7 @@ def play_on_files(task_id: str, config: dict, verdict: str, extra: str = "") -> 
     phase, step = state["history"][-1]["phase"], state["history"][-1]["step"]
     path = settings.TASKS_DIR / task_id / commands.artifact_name(phase, step, state)
     path.write_text(f"---\ntask_id: {task_id}\nphase: {phase}\nstep: {step}\n"
-                    f"verdict: {verdict}\n{extra}---\n\nBody.\n")
+                    f"verdict: {verdict}\n{extra}---\n\nBody.\n{findings_for(verdict)}")
     return path
 
 

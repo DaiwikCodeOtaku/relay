@@ -81,10 +81,53 @@ def read_report(text: str) -> dict:
                               and len(_RATED_ROW_LIKE.findall(text)) == len(findings)),
         "says_none": (read_one_section_cleanly and not findings and not unreadable_rows
                       and _says_only_none(rated_sections[0])),
+        "not_stated": _why_not_stated(text, rated_sections, findings, unreadable_rows),
         "capped_declared": _capped_declared(text, top),
         "blocks": blocks,
         "sections": markdown_blocks.sections(blocks),
     }
+
+
+# The lines the role prompts put under the table, for lows.
+_MARKS_LINE = re.compile(r"[\s>*_`-]*(?:fix now|record)[\s*_`]*:", re.IGNORECASE)
+NOT_STATED_MISSING = f"it has no '{RATED_HEADING}' section"
+NOT_STATED_REPEATED = f"it has more than one '{RATED_HEADING}' section, or a line that reads like one"
+NOT_STATED_FENCE = "a code block in it is never closed, so Relay cannot tell what is a finding"
+NOT_STATED_EMPTY = f"its '{RATED_HEADING}' section is empty, which does not say there are none"
+NOT_STATED_NO_ROWS = f"its '{RATED_HEADING}' section holds no finding Relay can read and does not say '{NO_FINDINGS_LINE}'"
+NOT_STATED_ROW = "Relay cannot read this row of its findings: {row}"
+NOT_STATED_MIXED = f"its '{RATED_HEADING}' section says '{NO_FINDINGS_LINE}' and lists findings"
+NOT_STATED_TEXT = "its findings table has other text with it: {line}"
+NOT_STATED_ELSEWHERE = "it has what looks like a finding outside the table Relay read"
+
+
+def _why_not_stated(text: str, rated_sections: list[list[str]], findings: list[dict],
+                    unreadable_rows: list[str]) -> str | None:
+    """Why the report does not say plainly what it found, or None when it
+    does: one section holding a table read in full, or `None.` alone. The
+    whole section counts, not only its rows, so nothing in it is passed
+    over. The row and line quoted are the role's words."""
+    if not rated_sections:
+        return NOT_STATED_MISSING
+    if len(rated_sections) > 1 or _rated_heading_like_lines(text) > 1:
+        return NOT_STATED_REPEATED
+    if markdown_blocks.has_unclosed_fence(text):
+        return NOT_STATED_FENCE
+    if unreadable_rows:
+        return NOT_STATED_ROW.format(row=unreadable_rows[0])
+    said = [line.strip() for line in rated_sections[0] if line.strip()]
+    if not said:
+        return NOT_STATED_EMPTY
+    words = [line for line in said if not line.startswith("|") and not _MARKS_LINE.match(line)]
+    if NO_FINDINGS_LINE in words and findings:
+        return NOT_STATED_MIXED
+    if not findings and said != [NO_FINDINGS_LINE]:
+        return NOT_STATED_NO_ROWS
+    if findings and words:
+        return NOT_STATED_TEXT.format(line=words[0])
+    if len(_RATED_ROW_LIKE.findall(text)) != len(findings):
+        return NOT_STATED_ELSEWHERE
+    return None
 
 
 def _is_title(line: str) -> bool:

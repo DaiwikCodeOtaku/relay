@@ -22,8 +22,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 import audit_ledger
+import base_trust
 import db
+import evidence
 import install_layout
+import project_profile
 import providers
 import registry
 import settings
@@ -232,6 +235,59 @@ def check_ledger() -> list[Finding]:
     return _lost_checkouts(lost) + ok(f"{events} events verified, {len(open_tasks)} open tasks")
 
 
+def _setups_of(alias: str, folder: Path, task_bases: list) -> list[tuple[str, str]]:
+    """[(where, which test setup it has)] for a project: its registered
+    folder, its default base as this machine last saw it, and the base of
+    each open task."""
+    report = project_profile.load_profile(folder)
+    found = [(alias, evidence.setup_in(report.profile) if report.valid else evidence.SETUP_MISSING)]
+    bases = {}
+    try:
+        base = base_trust.resolve(folder, None)
+        bases[f"{alias} on {base.name}"] = base.ref
+    except base_trust.BaseRefused:
+        pass  # a project with no default branch yet has nothing there to read
+    bases.update({f"{alias} on {name}, the base of {task}": commit for task, name, commit in task_bases if commit})
+    return found + [(where, evidence.setup_in(evidence.profile_at(folder, commit)[0]))
+                    for where, commit in bases.items()]
+
+
+def check_tests() -> list[Finding]:
+    """Which projects say how their tests are run. Nothing is run and the
+    network is not used, so no project is ever said to pass."""
+    try:
+        projects = {alias: folder for alias, folder in registry.projects().items() if _is_git_repo(folder)}
+    except registry.RegistryError:
+        return warn("not checked: the registry cannot be read", "correct the registry first")
+    open_bases: dict[str, list] = {}
+    findings = []
+    try:
+        config = settings.load_config()
+        if settings._sqlite_enabled(config):
+            settings.use_read_only_ledger()
+            for task, repo, name in settings.get_db_connection().execute(
+                    "SELECT task_id, repo, base FROM tasks WHERE status IN ('in_progress', 'blocked') "
+                    "ORDER BY task_id").fetchall():
+                open_bases.setdefault(repo, []).append((task, name, base_trust.recorded_commit(task, {"base": name}, config)))
+    except (SystemExit, db.DatabaseUnavailable):
+        pass  # check_config and check_ledger say what is wrong
+    except sqlite3.Error as problem:
+        findings += warn(f"the bases of open tasks were not checked: {printable(problem, 200)}")
+    states: dict[str, list[str]] = {}
+    for alias, folder in projects.items():
+        for where, state in _setups_of(alias, folder, open_bases.get(alias, [])):
+            states.setdefault(state, []).append(printable(where, 200))
+    missing = states.pop(evidence.SETUP_MISSING, [])
+    if missing:
+        findings += warn(f"no test command Relay can use, so no task there can finish as verified: {', '.join(missing)}",
+                         "run `relay init` in the project, check .relay/profile.yaml, and commit it to the base")
+    for state, names in states.items():
+        more = ("; Relay counts from the tool's own summary where it knows it" if state == evidence.SETUP_NOT_COUNTED
+                else "")
+        findings += ok(f"tests {state} (not run here{more}): {some_of(names)}")
+    return findings or ok("no project to look at")
+
+
 Check = Callable[[], list[Finding]]
 CHECKS: tuple[tuple[str, Check], ...] = (
     ("python", check_python),
@@ -239,6 +295,7 @@ CHECKS: tuple[tuple[str, Check], ...] = (
     ("config", check_config),
     ("install", check_install),
     ("registry", check_registry),
+    ("tests", check_tests),
     ("ledger", check_ledger),
 )
 

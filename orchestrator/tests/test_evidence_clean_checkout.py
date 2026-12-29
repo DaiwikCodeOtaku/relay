@@ -14,11 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import evidence
 import scratch_checkout
 from tests.git_fixtures import (  # noqa: F401  (repo is a fixture)
+    PASSES,
     commit_all, commit_of, git, own_temp_folder, repo, scratch_folders_in, write_profile,
 )
 
 # Passes only when the ignored marker file is there.
-NEEDS_MARKER = "test -f marker.ok"
+NEEDS_MARKER = f"test -f marker.ok && {PASSES}"
 
 
 def worktree_state(repo: Path) -> tuple[str, str]:
@@ -93,7 +94,7 @@ def test_a_run_with_no_ignored_files_says_nothing_of_them(repo, tmp_path):
 
 
 def test_a_clean_checkout_that_cannot_be_made_is_never_a_pass(repo, tmp_path, monkeypatch):
-    write_profile(repo, "true", "test_clean_checkout: true\n")
+    write_profile(repo, PASSES, "test_clean_checkout: true\n")
     commit_all(repo)
     monkeypatch.setattr(scratch_checkout, "_git", lambda *args, **kwargs: _Failed())
     run = evidence.run_tests(repo, tmp_path / "log.txt")

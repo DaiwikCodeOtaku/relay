@@ -26,18 +26,22 @@ import awake
 import base_trust
 import board_view
 import db
+import door
 import evidence
 import finding_origin
 import install
 import install_layout
 import migrate_legacy
 import practices
+import project_profile
 import proto
 import read_only_ledger
 import registry
+import release_record
 import risk_hint
 import risk_record
 import running
+import session_seen
 import settings
 import sizing
 import agents
@@ -57,9 +61,9 @@ from run_state import (
 from routing import (
     GATE_APPROVAL, GATE_ARBITER_ESCALATION, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE,
     GATE_BLOCKED, GATE_DEPLOY_APPROVAL, GATE_DEPLOY_FLAG_MISSING,
-    GATE_FIX_ROUNDS, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED, ROUTE_ADVANCE, ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS,
-    ROUTE_OWNER_GATE, ROUTE_RETRY_LIMIT, SEND_BACK_GATE_KINDS, VERDICTS_RELAY_TESTS, _deploy_flag,
-    decide_routing, determine_next, fix_round_summary, moves_past, send_back_target,
+    GATE_FIX_ROUNDS, GATE_NOT_VERIFIED, GATE_REPORT_UNCLEAR, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED, ROUTE_ADVANCE, ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS,
+    ROUTE_OWNER_GATE, ROUTE_RETRY_LIMIT, ROUTE_TEST_FIRST, SEND_BACK_GATE_KINDS, VERDICTS_RELAY_TESTS, _deploy_flag,
+    decide_open_ops, decide_routing, determine_next, fix_round_summary, moves_past, send_back_target,
     unconfirmed_run_reason,
 )
 from agents import artifact_name, build_prompt
@@ -69,7 +73,7 @@ import timing
 from owner_notes import owner_notes_prompt, read_owner_notes
 from recorded_runs import (
     _test_command_awaits_owner, _test_run_prompt, ensure_test_run, is_test_command_confirmed,
-    latest_test_run, read_test_runs,
+    latest_test_run, read_test_runs, run_for_the_checkout,
 )
 from read_api import (
     ERROR_INTERNAL, ERROR_LEDGER_UNAVAILABLE, ERROR_REPO_NOT_FOUND, ERROR_TASK_NOT_FOUND,
@@ -96,7 +100,7 @@ REASON_PRINT_LIMIT = 2000
 
 
 def _accept_test_command(task_id: str, state: dict, to_phase: str, gate: dict,
-                         config: dict) -> None:
+                         config: dict, session: dict) -> None:
     """Called by `relay override`: if the task is waiting for the owner to
     accept a changed test command and the override moves it forward to the
     phase that gate offered, record the acceptance. An override to anywhere
@@ -128,6 +132,14 @@ def _accept_test_command(task_id: str, state: dict, to_phase: str, gate: dict,
             return
     elif to_phase != determine_next(phase, verdict, config)[0]:
         return
+    runs = read_test_runs(task_id, config)
+    run_event = door.latest_run_event(task_id) if runs and runs[-1] == test_run else None
+    _record_tests_accepted(task_id, phase, step, test_run, run_event, session)
+
+
+def _record_tests_accepted(task_id: str, phase: str, step: int, test_run: dict, run_event: int | None,
+                           session: dict) -> None:
+    """Record and print the acceptance of what a passing run flagged."""
     harness_digest = test_run.get("harness_digest") if test_run.get("harness_changed") else None
     tests_run = test_run.get("tests_run") if test_run.get("tests_drop") else None
     harness_unchecked_at = test_run.get("commit") if test_run.get("harness_unchecked") else None
@@ -135,7 +147,8 @@ def _accept_test_command(task_id: str, state: dict, to_phase: str, gate: dict,
                                     step=step, command=test_run["command"],
                                     test_report=test_run.get("test_report"),
                                     commit=test_run.get("commit"), harness_digest=harness_digest,
-                                    tests_run=tests_run, harness_unchecked_at=harness_unchecked_at)
+                                    tests_run=tests_run, harness_unchecked_at=harness_unchecked_at,
+                                    run_event=run_event, session=session)
     commit = gate_card.printable(test_run.get("commit") or "this commit")[:12]
     if test_run.get("command_differs_from_base"):
         print(f"Accepted this task's test command: {test_run['command']}")
@@ -275,6 +288,10 @@ def cmd_start(task_id: str, auto: bool, config: dict, deploy_intent: bool = Fals
         print(f"Error: Task {task_id} already has a run. Use 'next' to advance or 'abort' to restart.")
         return 1
 
+    if repo is not None and _resolve_repo_path(repo) is None:
+        print(f"Error: '{repo}' is not a registered project. Register it first: {_CLI_CMD} init <path>")
+        return 1
+
     task_dir.mkdir(parents=True, exist_ok=True)
 
     task_sizing = sizing.read_brief_sizing(task_id)
@@ -342,9 +359,25 @@ def cmd_start(task_id: str, auto: bool, config: dict, deploy_intent: bool = Fals
         print(f"  Worktree: {state['worktree_path']}")
         print(f"  Branch:   {state['branch']} (base {state['base']} at "
               f"{base_trust.short(state['base_commit'])})")
+    _warn_if_it_cannot_be_verified(state, config)
 
     return agents.invoke_agent(first, task_id, prompt, config, auto, cwd=_task_cwd(state),
                                step=step)
+
+
+def _warn_if_it_cannot_be_verified(state: dict, config: dict) -> None:
+    """Said once, at the start: as things are, Relay could never prove this
+    task's work, so it could only be closed as not verified."""
+    checkout = state.get("worktree_path")
+    if not _sqlite_enabled(config):
+        why = door.FILES_BACKEND
+    elif not checkout:
+        why = "it has no checkout of a registered project, so Relay cannot run its tests"
+    elif evidence.setup_in(evidence.profile_at(Path(checkout), state["base_commit"])[0]) == evidence.SETUP_MISSING:
+        why = f"the base branch has no test command for Relay in {project_profile.PROFILE_RELATIVE_PATH}"
+    else:
+        return
+    print(f"  Warning: this task cannot finish as verified yet: {why}.")
 
 
 def _note_sleep_during_step(task_id: str, state: dict, phase: str, step, artifact: Path,
@@ -481,9 +514,14 @@ class FinishedStep:
     verdict: str
 
 
-def cmd_next(task_id: str, auto: bool, config: dict, force_phase: str | None = None) -> int:
+def cmd_next(task_id: str, auto: bool, config: dict, force_phase: str | None = None,
+             launches: list | None = None) -> int:
     """Parse the latest artifact and advance the workflow. Returns the
-    exit code; the CLI edge (relay.py) turns it into the process's exit."""
+    exit code; the CLI edge (relay.py) turns it into the process's exit.
+
+    With `launches`, a caller has a transaction open around this: the role
+    to start is put in the list for the caller to start once everything is
+    saved, and no test run is made (_all_or_nothing)."""
     state = load_run_state(task_id, config)
     refusal = _refusal_before_reading(task_id, state, config)
     if refusal is not None:
@@ -492,6 +530,8 @@ def cmd_next(task_id: str, auto: bool, config: dict, force_phase: str | None = N
     refusal = base_trust.check_before_step(task_id, state, config)
     if refusal is not None:
         return refusal
+    if force_phase is None and _ops_waits_for_proof(task_id, state, config):
+        return _prove_before_ops(task_id, state, config, auto, launches)
     already_routed = _latest_verdict_recorded(state)
     finished = _read_latest_verdict(task_id, state, config)
     if not isinstance(finished, FinishedStep):
@@ -510,14 +550,103 @@ def cmd_next(task_id: str, auto: bool, config: dict, force_phase: str | None = N
     judgment = _judgment_of_the_step(task_id, state, finished, config)
     if reroute:
         print(f"  Origins: {reroute.sentence}")
-    decision = _decide_where_next(task_id, state, routed, config, planned_deploy=planned_deploy,
-                                  force_phase=force_phase, test_run=test_run,
-                                  already_routed=already_routed, judgment=judgment,
-                                  reroute=reroute, origins_not_read=origins_not_read)
+    known = {"planned_deploy": planned_deploy, "force_phase": force_phase, "test_run": test_run,
+             "already_routed": already_routed, "judgment": judgment, "reroute": reroute,
+             "origins_not_read": origins_not_read}
+    decision = _decide_where_next(task_id, state, routed, config, ask_again=True, **known)
+    if decision.outcome == ROUTE_TEST_FIRST:
+        if launches is not None:
+            print(f"  Relay has not run the tests on this commit yet: run '{_CLI_CMD} next {task_id}'.")
+            return 1
+        _run_the_tests_here(task_id, state, routed.phase, _judged_step(state, finished, config), config)
+        decision = _decide_where_next(task_id, state, routed, config, **known)
+    if decision.failed_at_the_door:
+        test_run = read_test_runs(task_id, config)[-1]
     _record_the_arbiter_outcome(task_id, state, finished, decision, config)
     _record_the_sizing_judgment(task_id, judgment, config)
     return _act_on_routing(task_id, state, decision, routed, test_run, config, auto,
-                           judgment=judgment, owner_chose=force_phase is not None)
+                           judgment=judgment, owner_chose=force_phase is not None, launches=launches)
+
+
+def _run_the_tests_here(task_id: str, state: dict, phase: str, step: int | None, config: dict) -> None:
+    """Relay's own run on the commit that would close, when it has none."""
+    run = run_for_the_checkout(task_id, state, phase, step, config)
+    if run:
+        print(f"  {evidence.summary(run)}")
+
+
+def _ops_waits_for_proof(task_id: str, state: dict, config: dict) -> bool:
+    """The latest step is an Ops step an older Relay started without proof,
+    and it has not reported."""
+    if door.ops_step_without_proof(task_id, state, config) is None:
+        return False
+    return read_latest_step(task_id, state, config)["verdict"] is None
+
+
+def _prove_before_ops(task_id: str, state: dict, config: dict, auto: bool, launches: list | None) -> int:
+    """An open Ops step with no proof: get the proof, then hand out the
+    same step. What the proof needs first (the tests, a review of this
+    commit, the owner) comes first, as at any other door."""
+    latest = read_latest_step(task_id, state, config)
+    step = latest["step"]
+    print(f"Task: {task_id}")
+    decision = decide_open_ops(state, config, door.look(task_id, state, config, ask_again=True))
+    if decision.outcome == ROUTE_TEST_FIRST:
+        if launches is not None:
+            print(f"  Relay has not run the tests on this commit yet: run '{_CLI_CMD} next {task_id}'.")
+            return 1
+        _run_the_tests_here(task_id, state, "ops", step, config)
+        decision = decide_open_ops(state, config, door.look(task_id, state, config))
+    print(f"  Routing: {gate_card.printable(decision.reason, REASON_PRINT_LIMIT)}")
+    if decision.outcome == ROUTE_ADVANCE and decision.next_phase == "ops":
+        return _hand_out_ops_again(task_id, state, step, config, auto, launches)
+    runs = read_test_runs(task_id, config)
+    finished = FinishedStep(settings.TASKS_DIR / task_id / latest["artifact"], {"step": step}, "ops", "")
+    return _act_on_routing(task_id, state, decision, finished, runs[-1] if runs else None, config, auto,
+                           launches=launches)
+
+
+def _hand_out_ops_again(task_id: str, state: dict, step: int, config: dict, auto: bool,
+                        launches: list | None) -> int:
+    """The open Ops step, now with its proof recorded, to its role."""
+    prompt = agents.kept_prompt(task_id, step)
+    if prompt is None:  # an older Relay did not keep it, or the task was imported
+        return _dispatch_next(task_id, state, "ops", test_run=None, counts_as_retry=False, config=config,
+                              auto=auto, launches=launches)
+    try:
+        with run_state.ledger_writes(task_id, config):
+            proof = door.proof(door.look(task_id, state, config), door.OPS, how="next")
+            db.record_step_resumed(get_db_connection(), task_id, phase="ops", step=step, auto=auto, proof=proof)
+    except (door.Refused, db.NotProven) as refused:
+        return _say_not_proven(task_id, "go into Ops", refused)
+    print(f"\n  Relay has its proof. Handing out step {step} (ops) again: same step, same prompt.")
+    return _launch(launches, "ops", task_id, prompt, config, auto, _task_cwd(state), step)
+
+
+def _launch(launches: list | None, phase: str, task_id: str, prompt: str, config: dict, auto: bool,
+            cwd, step: int) -> int:
+    """Start the role now, or leave it to a caller that must save first."""
+    def start() -> int:
+        return agents.invoke_agent(phase, task_id, prompt, config, auto, cwd=cwd, step=step)
+    if launches is None:
+        return start()
+    launches.append(start)
+    return 0
+
+
+def _say_not_proven(task_id: str, move: str, refused: Exception, helps: str | None = None) -> int:
+    """Nothing was saved: say what is missing and what helps. Returns 1."""
+    print(f"\nNot done: {task_id} cannot {move}. Nothing was recorded.")
+    missing = refused.missing if isinstance(refused, door.Refused) else [str(refused).rstrip(".")]
+    for line in missing:
+        print(f"  - {gate_card.printable(line, REASON_PRINT_LIMIT)}")
+    print("  " + (helps or f"'{_CLI_CMD} next {task_id}' gets what is missing, where Relay can."))
+    print(f"  You can also close it without proof: {_unverified_command(task_id)}")
+    return 1
+
+
+def _unverified_command(task_id: str) -> str:
+    return f"{_CLI_CMD} override {task_id} done --unverified --note \"why\""
 
 
 def _latest_verdict_recorded(state: dict) -> bool:
@@ -534,8 +663,8 @@ def _refusal_before_reading(task_id: str, state: dict | None, config: dict) -> i
     if not state:
         print(f"Error: No run state for {task_id}. Use 'start' first.")
         return 1
-    if state.get("status") in ("completed", "abandoned"):
-        print(f"Task {task_id} is already {state['status']}.")
+    if state.get("status") in release_record.CLOSED_STATUSES:
+        print(f"Task {task_id} is already {release_record.of_task(task_id, state, config).words}.")
         return 0
     if state.get("status") == "blocked":
         _refuse_blocked(task_id, state, config)
@@ -838,10 +967,12 @@ def _record_the_sizing_judgment(task_id: str, judgment, config: dict) -> None:
 def _decide_where_next(task_id: str, state: dict, finished: FinishedStep, config: dict, *,
                        planned_deploy: bool | None, force_phase: str | None,
                        test_run: dict | None, already_routed: bool, judgment=None,
-                       reroute=None, origins_not_read: str | None = None):
+                       reroute=None, origins_not_read: str | None = None, ask_again: bool = False):
     """Routing's decision for the step (routing.py decides; this only
     gathers what it reads), with its reason printed. For a rerouted report,
-    `finished` carries the verdict it was routed as."""
+    `finished` carries the verdict it was routed as. `ask_again` as in door.look."""
+    look = read_api.look_for_routing(task_id, state, finished.phase, _judged_step(state, finished, config),
+                                     finished.verdict, judgment, config, ask_again=ask_again)
     test_runs = read_test_runs(task_id, config)
     arbiter_report = (_arbiter_report_to_route_on(task_id, finished, config)
                       if finished.phase == ARBITER else None)
@@ -859,7 +990,11 @@ def _decide_where_next(task_id: str, state: dict, finished: FinishedStep, config
                               security_stands_at=_security_stands_at(task_id, state, finished,
                                                                      config),
                               security_report_waiting=_security_report_beside(
-                                  task_id, state, finished, config) is not None)
+                                  task_id, state, finished, config) is not None,
+                              report_problem=read_api.why_the_report_is_unclear(
+                                  task_id, state, finished.phase, _judged_step(state, finished, config),
+                                  finished.verdict, finished.path.name, config),
+                              look=look)
     print(f"  Routing: {gate_card.printable(decision.reason, REASON_PRINT_LIMIT)}")
     return decision
 
@@ -936,7 +1071,7 @@ def _stale_approval(task_id: str, config: dict) -> bool:
 
 def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
                     test_run: dict | None, config: dict, auto: bool, judgment=None,
-                    owner_chose: bool = False) -> int:
+                    owner_chose: bool = False, launches: list | None = None) -> int:
     """Do what routing decided: close the task, stop for the owner (at a
     gate or at the limit on automatic rounds), or start the next phase.
     `judgment` is what the report said of the sizing, when it was a
@@ -945,10 +1080,7 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
     if read_api.reaches_a_release(decision) and _stale_approval(task_id, config):
         return 1
     if decision.outcome == ROUTE_COMPLETE:
-        _close(state)
-        save_run_state(task_id, state, config)
-        _say_it_is_done(task_id, state)
-        return 0
+        return _close_with_proof(task_id, state, config)
 
     if decision.redirected_to_tester:
         if _judged_step(state, finished, config) in parallel_gates.adopted_steps(task_id, config):
@@ -960,10 +1092,7 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
     if decision.outcome == ROUTE_COMPLETE_SKIPPING_OPS:  # Ops runs only for deploy tasks
         print(f"\n  No deploy intent set. Skipping ops.")
         print(f"  To run ops anyway: relay override {task_id} ops")
-        _close(state)
-        save_run_state(task_id, state, config)
-        _say_it_is_done(task_id, state)
-        return 0
+        return _close_with_proof(task_id, state, config)
 
     if decision.outcome in (ROUTE_OWNER_GATE, ROUTE_RETRY_LIMIT):
         _print_owner_gate(task_id, state, decision, finished.phase, finished.verdict,
@@ -981,7 +1110,7 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
     beside = (None if owner_chose or decision.architect_for_raise
               else _security_report_beside(task_id, state, finished, config))
     if beside and decision.next_phase == parallel_gates.PHASE:
-        return _route_on_the_security_report(task_id, state, beside, config, auto)
+        return _route_on_the_security_report(task_id, state, beside, config, auto, launches)
     if (beside and decision.next_phase == "builder"
             and (parallel_gates.PHASE, beside.verdict) in arbiter.HIGH_VERDICTS):
         parallel_gates.record_handed_to_builder(task_id, beside)
@@ -993,7 +1122,22 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
                           counts_as_retry=decision.counts_as_retry, config=config, auto=auto,
                           answers=answers, extra_prompt=extra_prompt,
                           security_beside=(auto and not owner_chose and finished.phase == "builder"
-                                           and decision.next_phase == "reviewer"))
+                                           and decision.next_phase == "reviewer"),
+                          launches=launches)
+
+
+def _close_with_proof(task_id: str, state: dict, config: dict) -> int:
+    """Close the task as completed: the proof and the close land together,
+    or neither does. Returns the exit code."""
+    try:
+        with run_state.ledger_writes(task_id, config):
+            proof = door.proof(door.look(task_id, state, config), door.COMPLETED, how="next")
+            _close(state)
+            save_run_state(task_id, state, config, proof=proof)
+    except (door.Refused, db.NotProven) as refused:
+        return _say_not_proven(task_id, "close as completed", refused)
+    _say_it_is_done(task_id, state)
+    return 0
 
 
 def _say_it_is_done(task_id: str, state: dict) -> None:
@@ -1005,7 +1149,7 @@ def _say_it_is_done(task_id: str, state: dict) -> None:
 
 
 def _route_on_the_security_report(task_id: str, state: dict, beside, config: dict,
-                                  auto: bool) -> int:
+                                  auto: bool, launches: list | None) -> int:
     """The Reviewer passed and Security's report from beside it is ready:
     it becomes the next step, and `relay next` routes on it at once, as it
     routes any Security report."""
@@ -1013,7 +1157,7 @@ def _route_on_the_security_report(task_id: str, state: dict, beside, config: dic
     print(f"\n  Security ran beside the Reviewer on {beside.commit[:12]}. Its report is step "
           f"{step}: {name}")
     print()
-    return cmd_next(task_id, auto, config)
+    return cmd_next(task_id, auto, config, launches=launches)
 
 
 def _words_after_the_ruling(decision, finished: FinishedStep) -> str:
@@ -1081,6 +1225,9 @@ def _print_owner_gate(task_id: str, state: dict, decision, phase: str, verdict: 
     if decision.gate_kind == GATE_FIX_ROUNDS:
         _print_fix_round_gate(task_id, report, fix_round_summary(state))
         return
+    if decision.gate_kind in (GATE_NOT_VERIFIED, GATE_REPORT_UNCLEAR):
+        _print_unproven_gate(task_id, decision, phase, report, test_run, config)
+        return
     if decision.gate_kind == GATE_RISK_UNANSWERED:
         _print_risk_unanswered_gate(task_id, decision, phase, verdict, report, test_run, config)
         return
@@ -1113,6 +1260,28 @@ def _print_owner_gate(task_id: str, state: dict, decision, phase: str, verdict: 
               f"(back to {gate_card.printable(_role_in_words(send_back_target(phase)))})")
         print(f"    {_CLI_CMD} override {task_id} <phase>")
         print(f"    {_CLI_CMD} abort {task_id}")
+
+
+def _print_unproven_gate(task_id: str, decision, phase: str, report: Path, test_run: dict | None,
+                         config: dict) -> None:
+    """The gate where Relay cannot tell that the work is done: a report
+    that does not say what it found, or something the close needs that no
+    role can put right."""
+    print(f"\n  HUMAN GATE: {gate_card.printable(decision.reason, REASON_PRINT_LIMIT)}.")
+    if decision.gate_kind == GATE_REPORT_UNCLEAR:
+        print(f"  Review the artifact at: {report}")
+        print(f"\n  To ask the {phase} again:")
+        print(f"    {_CLI_CMD} override {task_id} {phase}")
+    elif decision.accepts_tests:
+        run = read_test_runs(task_id, config)[-1]
+        _print_how_testing_changed(run)
+        print("  Accept it with the accept-tests choice on the card below.")
+    else:
+        print(f"\n  When that is put right, go on with: {_CLI_CMD} next {task_id}")
+    print(f"\n  To ask the {send_back_target(phase)} for changes:")
+    print(f"    {_CLI_CMD} send-back {task_id} --note \"what to change\"")
+    print(f"\n  To close it without proof (it will show as \"{release_record.NOT_VERIFIED_WORDS}\"):")
+    print(f"    {_unverified_command(task_id)}")
 
 
 # The most paths of one category `relay next` prints at the unanswered gate.
@@ -1190,13 +1359,31 @@ def _print_how_testing_changed(test_run: dict, accepts: str = APPROVAL_ACCEPTS) 
 def _dispatch_next(task_id: str, state: dict, next_phase: str, *, test_run: dict | None,
                    counts_as_retry: bool, config: dict, auto: bool,
                    answers: tuple[str, ...] = (), extra_prompt: str = "",
-                   security_beside: bool = False) -> int:
+                   security_beside: bool = False, launches: list | None = None) -> int:
     """Start the phase routing chose: count the round when nobody chose it,
     record the step and run its agent. `extra_prompt` is said to this step
     only. The round, the step and the save commit together; the agent runs
     after. `security_beside` asks for Security to run at the same time
-    where the task allows it (parallel_gates.py). Returns the agent's exit
-    code."""
+    where the task allows it (parallel_gates.py). Ops starts only with
+    proof, recorded with its step. Returns the agent's exit code."""
+    try:
+        started = _record_the_dispatch(task_id, state, next_phase, test_run=test_run,
+                                       counts_as_retry=counts_as_retry, config=config, answers=answers,
+                                       extra_prompt=extra_prompt, security_beside=security_beside)
+    except (door.Refused, db.NotProven) as refused:
+        return _say_not_proven(task_id, "go into Ops", refused)
+    step, prompt, beside_commit = started
+    if beside_commit:
+        return _run_with_security_beside(task_id, state, next_phase, step, prompt, beside_commit,
+                                         test_run, config)
+    return _launch(launches, next_phase, task_id, prompt, config, auto, _task_cwd(state), step)
+
+
+def _record_the_dispatch(task_id: str, state: dict, next_phase: str, *, test_run: dict | None,
+                         counts_as_retry: bool, config: dict, answers: tuple[str, ...],
+                         extra_prompt: str, security_beside: bool) -> tuple[int, str, str | None]:
+    """The step _dispatch_next starts, saved: (its number, its prompt, the
+    commit Security runs on beside it or None)."""
     sizing_check = risk_record.sizing_prompt(task_id, state, next_phase, config)
     beside_commit = None
     if security_beside:
@@ -1217,18 +1404,15 @@ def _dispatch_next(task_id: str, state: dict, next_phase: str, *, test_run: dict
         prompt += _what_this_role_is_handed(task_id, state, next_phase, step, config)
         prompt += sizing_check
         agents.keep_prompt(task_id, step, prompt)
-        dispatch_step(task_id, state, next_phase, step, name, config)
+        proof = (door.proof(door.look(task_id, state, config), door.OPS, how="next")
+                 if next_phase == "ops" else None)
+        dispatch_step(task_id, state, next_phase, step, name, config, proof=proof)
         save_run_state(task_id, state, config)
         _record_the_arbiter_started(task_id, state, next_phase, step, name, config)
 
     print(f"\n  Next phase: {next_phase}")
     print(f"  Artifact: {name}")
-
-    if beside_commit:
-        return _run_with_security_beside(task_id, state, next_phase, step, prompt, beside_commit,
-                                         test_run, config)
-    return agents.invoke_agent(next_phase, task_id, prompt, config, auto, cwd=_task_cwd(state),
-                               step=step)
+    return step, prompt, beside_commit
 
 
 def _run_with_security_beside(task_id: str, state: dict, phase: str, step: int, prompt: str,
@@ -1287,7 +1471,9 @@ def cmd_status(task_id: str, config: dict):
         raise TaskNotFound(f"No run state for {task_id}.")
 
     print(f"Task: {state.get('task_id', task_id)}")
-    print(f"  Status: {state.get('status', 'unknown')}")
+    close = release_record.of_task(task_id, state, config)
+    print(f"  Status: {close.words}")
+    _print_lines([gate_card.printable(line, REASON_PRINT_LIMIT) for line in close.lines()], indent="    ")
     print(f"  Phase: {state.get('current_phase', 'unknown')}")
     print(f"  Deploy intent: {state.get('deploy_intent', False)}")
     print(f"  Sizing:")
@@ -1462,9 +1648,11 @@ def cmd_list(config: dict):
             return
         print(f"{'Task ID':<40} {'Status':<15} {'Phase':<15} {'Updated'}")
         print("-" * 90)
+        closed = release_record.closes(get_db_connection(),
+                                       {state["task_id"]: str(state.get("status", "?")) for state in states})
         for state in states:
             print(
-                f"{state['task_id']:<40} {state.get('status', '?'):<15} "
+                f"{state['task_id']:<40} {closed[state['task_id']].short_words:<15} "
                 f"{state.get('current_phase', '?'):<15} {state.get('updated', '?')}"
             )
         return
@@ -1481,7 +1669,7 @@ def cmd_list(config: dict):
         state = load_run_state(tid, config)
         if state:
             print(
-                f"{tid:<40} {state.get('status', '?'):<15} "
+                f"{tid:<40} {release_record.of_task(tid, state, config).short_words:<15} "
                 f"{state.get('current_phase', '?'):<15} {state.get('updated', '?')}"
             )
 
@@ -1496,20 +1684,30 @@ def _close(state: dict) -> None:
 
 def cmd_override(task_id: str, phase: str, config: dict, auto: bool = False,
                  note: str | None = None, log_items: list[dict] | None = None,
-                 seen_head: str | None = None) -> int:
+                 seen_head: str | None = None, unverified: bool = False) -> int:
     """Manually set the next phase (human override). `note` is what the owner
     says while doing it: recorded with the approval and given to later agents.
     `log_items` are the findings the owner accepts and logs as follow-ups
     (only `relay decide ... accept-and-log` gives them), recorded first.
     `seen_head` is the commit the owner decided on; at any other nothing is
-    recorded (db.CheckoutMoved). Returns the exit code."""
+    recorded (db.CheckoutMoved). `done` and `ops` need the proof every
+    close needs; `unverified` closes without it (cmd_close_unverified).
+    Returns the exit code."""
+    if unverified:
+        return cmd_close_unverified(task_id, phase, config, note)
     state = load_run_state(task_id, config)
     if not state:
         print(f"No run state for {task_id}.")
         return 1
     if state.get("status") == "abandoned":
-        print(f"Task {task_id} was aborted, and an aborted task stays closed. Start a new one instead.")
+        how = ("closed without proof, and stays closed"
+               if release_record.of_task(task_id, state, config).status == release_record.CLOSED_UNVERIFIED
+               else "aborted, and an aborted task stays closed")
+        print(f"Task {task_id} was {how}. Start a new one instead.")
         return 1
+    if state.get("status") == "completed" and phase == "done":
+        print(f"Task {task_id} is already {release_record.of_task(task_id, state, config).words}.")
+        return 0
 
     allowed = PIPELINE_ORDER + ["done"]  # legacy phases are readable, not runnable
     latest_step = read_latest_step(task_id, state, config)
@@ -1532,8 +1730,111 @@ def cmd_override(task_id: str, phase: str, config: dict, auto: bool = False,
     # Overriding out of a stop at the limit is the owner's decision: the
     # stopped phase's count starts again wherever the task goes.
     gate = read_api.read_gate(task_id, state, latest_step, config)
-    return _override_into(task_id, state, phase, note, gate, config, auto, latest_step,
-                          log_items=log_items, seen_head=seen_head)
+    try:
+        return _override_into(task_id, state, phase, note, gate, config, auto, latest_step,
+                              log_items=log_items, seen_head=seen_head)
+    except HighNeedsOwner as refused:
+        print(f"Not done: {refused} Nothing was recorded.")
+        print(f"  It can go back for a fix from any session: {_CLI_CMD} send-back {task_id}")
+        return 1
+    except (door.Refused, db.NotProven) as refused:
+        return _say_not_proven(task_id, "go into Ops" if phase == "ops" else "close as completed", refused)
+
+
+class HighNeedsOwner(Exception):
+    """A move past a finding rated high, from a session that is not the owner's."""
+
+
+def _accept_highs_moved_past(task_id: str, state: dict, phase: str, config: dict, session) -> None:
+    """Going forward past a report that holds a high accepts it, which only
+    the owner may do. Recorded with the move; refused, before anything is
+    saved, from an agent's session."""
+    reviews = door.highs_moved_past(task_id, state, config, phase)
+    if not reviews:
+        return
+    refusal = session_seen.refusal(session, "accept a high finding")
+    if refusal:
+        raise HighNeedsOwner(f"{reviews[0].high_words}. {refusal}")
+    door.accept_highs(task_id, reviews, phase, session.as_record())
+    for review in reviews:
+        print(f"Accepted: {gate_card.printable(review.high_words, REASON_PRINT_LIMIT)}.")
+
+
+def cmd_close_unverified(task_id: str, phase: str, config: dict, note: str | None) -> int:
+    """The owner closes a task without proof. It never shows as completed,
+    cannot be reopened and never opens Ops. It skips every check of the
+    work, so it is there when the checkout is gone or git fails; what was
+    missing is recorded with the reason. Returns the exit code."""
+    if phase != "done":
+        print(f"--unverified only closes a task: {_unverified_command(task_id)}. Nothing goes into Ops, or on to "
+              f"another role, without proof.")
+        return 1
+    state = load_run_state(task_id, config)
+    if not state:
+        print(f"No run state for {task_id}.")
+        return 1
+    if state.get("status") in release_record.CLOSED_STATUSES:
+        print(f"Task {task_id} is already {release_record.of_task(task_id, state, config).words}.")
+        return 1
+    note, kept = _checked_note(note)
+    if not kept:
+        return 1
+    if not note:
+        print(f"Closing without proof needs your reason: {_unverified_command(task_id)}")
+        return 1
+    session = session_seen.look()
+    refusal = session_seen.refusal(session, "close a task without proof")
+    if refusal:
+        print(f"Not closed: {refusal} Nothing was recorded.")
+        return 1
+    record = {"reason": note, "missing": _missing_for_the_record(task_id, state, config),
+              "session": session.as_record(),
+              "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    try:
+        # A rollback looks for such tasks before it switches (install.py), so
+        # neither may slip past the other.
+        with install_layout.install_lock(settings.RELAY_HOME):
+            other = _another_version_is_live()
+            if other and not _sqlite_enabled(config):
+                print(f"Not closed: Relay was switched to version {other} while this ran. Nothing was recorded.")
+                return 1
+            _save_unverified(task_id, state, record, config)
+    except install_layout.InstallUnderWay as busy:
+        print(f"Not closed: {busy} Try again when it has finished.")
+        return 1
+    awake.release(settings.TASKS_DIR / task_id)
+    print(f"Task {task_id} is {release_record.NOT_VERIFIED_WORDS}. It cannot be reopened.")
+    for line in record["missing"]:
+        print(f"  Missing: {gate_card.printable(line, REASON_PRINT_LIMIT)}")
+    return 0
+
+
+def _missing_for_the_record(task_id: str, state: dict, config: dict) -> list[str]:
+    """What the close lacks. A close without proof must work whatever is
+    broken, so a check that itself fails is only said."""
+    try:
+        return door.look(task_id, state, config).what_is_missing()
+    except Exception as problem:  # the owner must always be able to close
+        return [f"Relay could not work out what was missing ({type(problem).__name__})"]
+
+
+def _another_version_is_live() -> str | None:
+    """The live version of this install, when it is not the one running."""
+    if settings.VERSION_ID is None:
+        return None
+    live = install_layout.live_version(settings.RELAY_HOME)
+    return live if live and live != settings.VERSION_ID else None
+
+
+def _save_unverified(task_id: str, state: dict, record: dict, config: dict) -> None:
+    if _sqlite_enabled(config):
+        with run_state.ledger_writes(task_id, config):
+            db.close_unverified(get_db_connection(), task_id, record)
+        return
+    state["status"] = "abandoned"
+    state["updated"] = record["at"]
+    state[db.UNVERIFIED_KEY] = record
+    save_run_state(task_id, state, config)
 
 
 def _override_into(task_id: str, state: dict, phase: str, note: str | None, gate: dict,
@@ -1544,22 +1845,26 @@ def _override_into(task_id: str, state: dict, phase: str, note: str | None, gate
     logged (`log_items`), record the override, start the counts the owner
     decided again, and start the phase (or close the task). Every write
     commits together; the agent runs after. Returns the exit code."""
-    if phase != "done":
-        refusal = base_trust.check_before_step(task_id, state, config)
-        if refusal is not None:
-            return refusal
+    # A close is checked against the base as it is now, too: its test rules may have changed.
+    refusal = base_trust.check_before_step(task_id, state, config)
+    if refusal is not None:
+        if phase == "done":
+            print(f"  To close it without proof: {_unverified_command(task_id)}")
+        return refusal
     stopped_phase = gate["next_phase"] if gate["kind"] == GATE_RETRY_LIMIT else None
-    sizing_check = risk_record.sizing_prompt(task_id, state, phase, config)
+    session = session_seen.look()
+    proof = None
     with run_state.ledger_writes(task_id, config):
         if phase in ("ops", "done") and _stale_approval(task_id, config):
             return 1
         _record_the_verdict_moved_past(task_id, state, latest_step, config)
+        _accept_highs_moved_past(task_id, state, phase, config, session)
         if _sqlite_enabled(config):
             if log_items:
                 db.record_follow_ups(get_db_connection(), task_id, step=latest_step["step"],
                                      phase=latest_step["phase"], report=latest_step["artifact"],
                                      items=log_items)
-            _accept_test_command(task_id, state, phase, gate, config)
+            _accept_test_command(task_id, state, phase, gate, config, session.as_record())
             db.record_approval(get_db_connection(), task_id, phase=state.get("current_phase"),
                                 next_phase=phase, method="override", note=note,
                                 stopped_phase=stopped_phase, seen_head=seen_head)
@@ -1568,9 +1873,12 @@ def _override_into(task_id: str, state: dict, phase: str, note: str | None, gate
         if stopped_phase:
             reset_retries(state, stopped_phase)
 
+        if phase in ("done", "ops"):
+            proof = door.proof(door.look(task_id, state, config),
+                               door.COMPLETED if phase == "done" else door.OPS, how="override")
         if phase == "done":
             _close(state)
-            save_run_state(task_id, state, config)
+            save_run_state(task_id, state, config, proof=proof)
         else:
             reset_retries(state, phase)  # the owner chose this round
             step = get_next_step(task_id, config)
@@ -1581,10 +1889,10 @@ def _override_into(task_id: str, state: dict, phase: str, note: str | None, gate
                 prompt += _test_run_prompt(task_id, test_runs[-1], phase)
             prompt += owner_notes.prompt_with(task_id, config, note)
             prompt += _what_this_role_is_handed(task_id, state, phase, step, config)
-            prompt += sizing_check
+            prompt += risk_record.sizing_prompt(task_id, state, phase, config)
             state["status"] = "in_progress"
             agents.keep_prompt(task_id, step, prompt)
-            dispatch_step(task_id, state, phase, step, name, config)
+            dispatch_step(task_id, state, phase, step, name, config, proof=proof)
             save_run_state(task_id, state, config)
             _record_the_arbiter_started(task_id, state, phase, step, name, config)
 
@@ -1605,11 +1913,18 @@ def _record_the_verdict_moved_past(task_id: str, state: dict, latest_step: dict 
     """The owner overrides past a report whose verdict `relay next` has not
     read yet: record it, as `relay next` and a send-back do, so every later
     check that reads the recorded verdicts (Security's high, for one) sees
-    the report the owner moved past."""
-    if not latest_step or latest_step["recorded"] or latest_step["verdict"] is None:
+    the report the owner moved past. What the report says of the sizing is
+    recorded too, so a raise adds its reviews before the proof is checked.
+    `relay next` records that after the verdict, and can be stopped between."""
+    if not latest_step or latest_step["verdict"] is None:
         return
-    _record_step_verdict(task_id, state, latest_step["phase"], latest_step["step"],
-                         latest_step["verdict"], config)
+    phase, step = latest_step["phase"], latest_step["step"]
+    if not latest_step["recorded"]:
+        _record_step_verdict(task_id, state, phase, step, latest_step["verdict"], config)
+    if latest_step["artifact"]:
+        report = read_api._frontmatter_or_empty(settings.TASKS_DIR / task_id / latest_step["artifact"])
+        judgment = risk_record.judgment_for_step(task_id, state, phase, step, report, config)
+        _record_the_sizing_judgment(task_id, judgment, config)
 
 
 def cmd_send_back(task_id: str, config: dict, auto: bool = False,
@@ -1629,8 +1944,8 @@ def cmd_send_back(task_id: str, config: dict, auto: bool = False,
     if not state:
         print(f"No run state for {task_id}.")
         return 1
-    if state.get("status") in ("completed", "abandoned"):
-        print(f"Task {task_id} is already {state['status']}.")
+    if state.get("status") in release_record.CLOSED_STATUSES:
+        print(f"Task {task_id} is already {release_record.of_task(task_id, state, config).words}.")
         return 1
 
     if _refused_for_a_report_name(task_id, config, f"{_CLI_CMD} send-back {task_id}"):
@@ -1656,7 +1971,13 @@ def cmd_send_back(task_id: str, config: dict, auto: bool = False,
     phase = latest_step["phase"]
     # At the limit stop the round goes to the phase that was stopped.
     rework_phase = gate["next_phase"] if kind == GATE_RETRY_LIMIT else send_back_target(phase)
-    return _send_back(task_id, state, latest_step, rework_phase, note, config, auto)
+    if rework_phase == "ops" and _sqlite_enabled(config) and door.look(task_id, state, config, ask_again=True).needs_run:
+        _run_the_tests_here(task_id, state, phase, latest_step["step"], config)
+    try:
+        return _send_back(task_id, state, latest_step, rework_phase, note, config, auto)
+    except (door.Refused, db.NotProven) as refused:
+        return _say_not_proven(task_id, "go back into Ops", refused,
+                               helps=f"'{_CLI_CMD} override {task_id} reviewer' starts the reviews of this commit.")
 
 
 def _send_back(task_id: str, state: dict, latest_step: dict, rework_phase: str,
@@ -1686,7 +2007,9 @@ def _send_back(task_id: str, state: dict, latest_step: dict, rework_phase: str,
         prompt += _sent_back_words(latest_step, ruled_on)
 
         agents.keep_prompt(task_id, step, prompt)
-        dispatch_step(task_id, state, rework_phase, step, name, config)
+        proof = (door.proof(door.look(task_id, state, config), door.OPS, how="send-back")
+                 if rework_phase == "ops" else None)
+        dispatch_step(task_id, state, rework_phase, step, name, config, proof=proof)
         save_run_state(task_id, state, config)
         _record_sent_back(task_id, config, phase, verdict, rework_phase, note)
         prompt += owner_notes.prompt_for_send_back(task_id, config, note)
@@ -1770,9 +2093,9 @@ def cmd_note(task_id: str, config: dict, note: str | None) -> int:
         db.record_owner_note(get_db_connection(), task_id, phase=state.get("current_phase"),
                              step=latest_step["step"] if latest_step else None, note=note)
     count = len(read_owner_notes(task_id, config))
-    if state.get("status") in ("completed", "abandoned"):
+    if state.get("status") in release_record.CLOSED_STATUSES:
         print(f"Note recorded on {task_id} ({count} from the owner so far). The task is "
-              f"{state['status']}, so no agent will be given it; it is on the record.")
+              f"{release_record.of_task(task_id, state, config).words}, so no agent will be given it; it is on the record.")
         return 0
     print(f"Note recorded on {task_id} ({count} from the owner so far). Later agents will be given it.")
     print(f"  An agent that is already running will not see it; the next one will.")
@@ -1784,8 +2107,8 @@ def _resize_refusal(task_id: str, state: dict | None, size: str | None, risky: s
     """Why `relay resize` cannot record this, in one line, or None."""
     if not state:
         return f"No run state for {gate_card.printable(task_id)}."
-    if state.get("status") in ("completed", "abandoned"):
-        return f"Task {task_id} is already {state['status']}; its sizing can no longer change."
+    if state.get("status") in release_record.CLOSED_STATUSES:
+        return f"Task {task_id} is already {release_record.of_task(task_id, state, config).words}; its sizing can no longer change."
     if not _sqlite_enabled(config):
         return "Re-sizing is recorded in the ledger; this task is on the files backend."
     if size is None and risky is None:
@@ -1803,8 +2126,9 @@ def _resize_refusal(task_id: str, state: dict | None, size: str | None, risky: s
 
 def cmd_resize(task_id: str, config: dict, size: str | None, risky: str | None,
                reason: str | None) -> int:
-    """The owner changes a task's sizing, either way, with a reason: the
-    only way a sizing is ever lowered. Recorded as a further `sized` event
+    """Change a task's sizing, either way, with a reason: the only way a
+    sizing is ever lowered. Only the owner may make a task less risky, which
+    drops the reviews its close needs. Recorded as a further `sized` event
     with the trigger "owner". It changes no step that already ran, only
     which roles lie ahead. Each refusal is one line and exit 1, and
     records nothing. Returns the exit code."""
@@ -1818,13 +2142,18 @@ def cmd_resize(task_id: str, config: dict, size: str | None, risky: str | None,
         return 1
     wanted_risky = sizing.yes_or_no(risky) if risky is not None else None
     size = sizing.size_word(size) if size is not None else None
-    before = sizing.read_sizing(task_id, config)
-    after = sizing.owner_change(before, size, wanted_risky)
-    if (after.size, after.risky) == (before.size, before.risky):
-        print(f"Nothing to change: already size {before.size}, risky {sizing.yes_no(before.risky)}.")
-        return 0
     reason = sizing.one_line_reason(reason)
     with run_state.ledger_writes(task_id, config):
+        before = sizing.read_sizing(task_id, config)
+        after = sizing.owner_change(before, size, wanted_risky)
+        if (after.size, after.risky) == (before.size, before.risky):
+            print(f"Nothing to change: already size {before.size}, risky {sizing.yes_no(before.risky)}.")
+            return 0
+        if before.risky and not after.risky:
+            refusal = session_seen.refusal(session_seen.look(), "make a task less risky")
+            if refusal:
+                print(f"Not changed: {refusal} Nothing was recorded.")
+                return 1
         risk_record.owner_resize(task_id, state, size, wanted_risky, reason, config)
     words = sizing.change_words({"size": before.size, "risky": before.risky},
                                 {"size": after.size, "risky": after.risky})
@@ -1902,34 +2231,77 @@ def _offered_choice(task_id: str, status: dict, choice_name: str, step: int, gat
         return None, f"move-to needs --to with one of: {', '.join(choice.targets)}."
     if choice.name != "move-to" and to_phase:
         return None, "--to is for move-to."
-    if choice.action == gate_card.NOTE and not (note or "").strip():
-        return None, "note needs --note or --note-file."
+    if choice.action in (gate_card.NOTE, gate_card.CLOSE_UNVERIFIED) and not (note or "").strip():
+        return None, f"{choice.name} needs --note or --note-file."
     return choice, ""
 
 
 def _sign_off_and_go_on(task_id: str, note: str | None, config: dict, auto: bool,
                         seen_head: str | None = None) -> int:
-    """Approve the commit the checkout holds, as `relay approve` does, then route again."""
-    problem = audit.approve(get_db_connection(), task_id, seen_head)
-    if problem:
-        print(f"Not approved: {problem}")
+    """Approve the commit the checkout holds, as `relay approve` does, then
+    route again. The approval, the note and the move are saved together."""
+    def approve() -> str | None:
+        problem = audit.approve(get_db_connection(), task_id, seen_head)
+        return f"Not approved: {problem}" if problem else None
+    return _all_or_nothing(task_id, note, config, auto, approve, seen_head)
+
+
+def _accept_tests_and_go_on(task_id: str, note: str | None, config: dict, auto: bool,
+                            seen_head: str | None = None) -> int:
+    """The owner accepts Relay's run of the changed tests: this very run,
+    on this commit. The acceptance, the note and the move it allows are
+    saved together."""
+    session = session_seen.look()
+    refusal = session_seen.refusal(session, "accept changed tests")
+    if refusal:
+        print(f"Not accepted: {refusal} Nothing was recorded.")
         return 1
-    if note:  # after the approval, so an approval refused leaves nothing behind
-        noted = cmd_note(task_id, config, note)
-        if noted:
-            return noted
-    return cmd_next(task_id, auto, config)
+
+    def accept() -> str | None:
+        found = door.look(task_id, load_run_state(task_id, config), config)
+        run = found.changed_tests
+        if run is None or found.blockers or found.missing:
+            return f"Not accepted: {'; '.join(found.what_is_missing()) or 'no run is waiting for your acceptance'}."
+        _record_tests_accepted(task_id, run["phase"], run["step"], run, found.run_event, session.as_record())
+        return None
+    return _all_or_nothing(task_id, note, config, auto, accept, seen_head)
+
+
+class _Undone(Exception):
+    """A part of one decision could not be made, so none of it is saved."""
+
+
+def _all_or_nothing(task_id: str, note: str | None, config: dict, auto: bool, first, seen_head: str | None) -> int:
+    """`first` (which returns why it cannot be done, or None), the note and
+    `relay next`, in one transaction. A checkout that moved off the commit
+    the owner was shown undoes all of it (db.CheckoutMoved). The role that
+    follows starts once it is saved. Returns the exit code."""
+    launches: list = []
+    try:
+        with run_state.ledger_writes(task_id, config):
+            problem = first()
+            if problem:
+                raise _Undone(problem)
+            if note and cmd_note(task_id, config, note):
+                raise _Undone("")
+            if cmd_next(task_id, auto, config, launches=launches):
+                raise _Undone("Not done: the task could not go on, so nothing was recorded.")
+            state = load_run_state(task_id, config)
+            head = audit_ledger.current_head(_task_cwd(state))
+            if seen_head and head != seen_head:
+                raise db.CheckoutMoved(f"the checkout moved from {seen_head[:12]} to {(head or 'no commit')[:12]} "
+                                       f"while this was being recorded")
+    except _Undone as undone:
+        if str(undone):
+            print(undone)
+        return 1
+    return launches[0]() if launches else 0
 
 
 def _apply(choice: gate_card.Choice, task_id: str, to_phase: str | None, note: str | None,
            config: dict, auto: bool, seen_head: str | None = None) -> int:
     """The CLI command the choice is, called exactly as `relay` calls it,
-    and its exit code. Abort takes no note, so a note given with it is
-    recorded first, by `relay note`, and a note refused stops the abort."""
-    if note and choice.action == gate_card.ABORT:
-        noted = cmd_note(task_id, config, note)
-        if noted:
-            return noted
+    and its exit code."""
     if choice.action == gate_card.OVERRIDE:
         return cmd_override(task_id, to_phase or choice.targets[0], config, auto, note=note,
                             log_items=list(choice.logs) or None, seen_head=seen_head)
@@ -1938,7 +2310,11 @@ def _apply(choice: gate_card.Choice, task_id: str, to_phase: str | None, note: s
     if choice.action == gate_card.SEND_BACK:
         return cmd_send_back(task_id, config, auto, note=note)
     if choice.action == gate_card.ABORT:
-        return cmd_abort(task_id, config)
+        return cmd_abort(task_id, config, note)
+    if choice.action == gate_card.CLOSE_UNVERIFIED:
+        return cmd_close_unverified(task_id, "done", config, note)
+    if choice.action == gate_card.ACCEPT_TESTS:
+        return _accept_tests_and_go_on(task_id, note, config, auto, seen_head)
     return cmd_note(task_id, config, note)
 
 
@@ -1994,8 +2370,8 @@ def cmd_decide(task_id: str, choice_name: str, step: int, gate_kind: str, to_pha
                                           to_phase, note)
         if choice is None:
             return _refuse(task_id, why_not, config)
-        if choice.action == gate_card.SIGN_OFF and seen is None:
-            return _refuse(task_id, "approve-commit is for the commit you were shown, so it needs the --seen "
+        if choice.action in (gate_card.SIGN_OFF, gate_card.ACCEPT_TESTS) and seen is None:
+            return _refuse(task_id, f"{choice.name} is for the commit you were shown, so it needs the --seen "
                                     "value from the card.", config)
         notes_before = len(read_owner_notes(task_id, config))
         try:
@@ -2150,8 +2526,10 @@ def _print_validation(task_id: str, errors: list, warnings: list) -> int:
     return 0
 
 
-def cmd_abort(task_id: str, config: dict) -> int:
-    """Abort a task run. Returns the exit code."""
+def cmd_abort(task_id: str, config: dict, note: str | None = None) -> int:
+    """Abort a task run, which only the owner may do; `note` is his reason.
+    Looked at before anything is recorded, so a refusal leaves no note
+    behind. Returns the exit code."""
     state = load_run_state(task_id, config)
     if not state:
         print(f"No run state for {task_id}.")
@@ -2159,10 +2537,31 @@ def cmd_abort(task_id: str, config: dict) -> int:
     if state.get("status") == "completed":
         print(f"Task {task_id} is already completed, so there is nothing to abort.")
         return 1
+    if state.get("status") == "abandoned":
+        print(f"Task {task_id} is already {release_record.of_task(task_id, state, config).words}.")
+        return 1
+    note, kept = _checked_note(note)
+    if not kept:
+        return 1
+    refusal = session_seen.refusal(session_seen.look(), "abort a task")
+    if refusal:
+        print(f"Not aborted: {refusal} Nothing was recorded.")
+        return 1
+    return abort_task(task_id, state, config, note)
+
+
+def abort_task(task_id: str, state: dict, config: dict, note: str | None = None) -> int:
+    """The abort itself, with its note, saved together. Who may ask for it
+    is cmd_abort's to check; `relay demo` ends its own throwaway task here."""
     state["status"] = "abandoned"
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     state["updated"] = now
-    save_run_state(task_id, state, config)
+    with run_state.ledger_writes(task_id, config):
+        if note and _sqlite_enabled(config):
+            latest = read_latest_step(task_id, state, config)
+            db.record_owner_note(get_db_connection(), task_id, phase=state.get("current_phase"),
+                                 step=latest["step"] if latest else None, note=note)
+        save_run_state(task_id, state, config)
     awake.release(settings.TASKS_DIR / task_id)
     print(f"Task {task_id} aborted.")
     return 0

@@ -14,7 +14,7 @@
   <a href="LICENSE"><img alt="license: MIT" src="https://img.shields.io/badge/license-MIT-64748b.svg"></a>
 </p>
 
-> **Known issue in 0.4.0:** a task can be marked completed without passing tests on its final code. Until a fix ships, run your tests yourself before you merge or release. [Details and workaround](https://github.com/netdevjamie/relay/issues/7)
+> **Known issue in 0.4.0:** a task can be marked completed without passing tests on its final code. The fix is on the default branch and not yet in a release. On 0.4.0, run your tests yourself before you merge or release. [Details and workaround](https://github.com/netdevjamie/relay/issues/7)
 
 ```text
 RELAY(1)                    Local Agent Orchestrator                   RELAY(1)
@@ -193,7 +193,9 @@ flowchart TD
     S -->|critical findings| B
     S -->|secure| X
     X -->|yes| O[Ops]
-    X -->|no| done([Done on branch])
+    X -->|no| D2[[Relay checks the final commit]]
+    D2 -->|tests or a review missing| R
+    D2 -->|proven| done([Done on branch])
     O --> G3{{Owner runs deploy}}
     G3 --> done
 
@@ -211,7 +213,8 @@ Hexagons are owner gates. On `risky: yes` tasks under `--auto`, **Security** run
 
 - **Dynamic risk sizing.** After each Builder round, Relay flags risk categories matched against trusted `risk_paths` from the base branch. Reviewer or Arbiter can raise sizing mid-run; only the owner can lower it (`relay resize`).
 - **Commit-pinned verification.** Relay refuses dirty worktrees, runs your test command at `HEAD`, checks test counts via JUnit XML when configured, halts if a branch altered the test command or test harness, and runs new/changed tests against `base` (*seen to fail*) in a throwaway clone.
-- **Bounded loops.** The read-only **Arbiter** breaks repeated fix loops or warning verdicts and is hard-fenced by code: it can never approve past an open Security high, a failed test run, or into Ops/completion without your gate.
+- **No close without proof.** A task closes as completed, or goes into Ops, only when Relay's own tests passed on the exact final commit and every required review judged that commit and said what it found. Only you can close one without that, and it shows as **closed, not verified**. [What this cannot stop](docs/security.md#what-only-you-can-do)
+- **Bounded loops.** The read-only **Arbiter** breaks repeated fix loops or warning verdicts and is hard-fenced by code: it can never approve past a high finding from any review, a failed test run, or into Ops/completion without your gate.
 
 ## ROLES
 

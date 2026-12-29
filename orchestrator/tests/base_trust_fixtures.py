@@ -17,6 +17,7 @@ import db
 import read_api
 import settings
 from tests.git_fixtures import commit_all, git
+from tests.report_fixtures import findings_for
 
 
 @dataclass
@@ -74,7 +75,7 @@ def finish_the_current_step(task_id: str, verdict: str, config: dict) -> None:
     latest = read_api.status_payload(task_id, config)["latest_step"]
     (settings.TASKS_DIR / task_id / latest["artifact"]).write_text(
         f"---\ntask_id: {task_id}\nphase: {latest['phase']}\nstep: {latest['step']}\n"
-        f"verdict: {verdict}\n---\n\nBody.\n")
+        f"verdict: {verdict}\n---\n\nBody.\n{findings_for(verdict)}")
 
 
 def next_(capsys, config: dict, task_id: str = "t") -> tuple[int, str]:

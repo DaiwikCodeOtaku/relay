@@ -25,12 +25,15 @@ import run_state
 import routing
 import read_api
 import commands
+from tests.git_fixtures import give_a_checkout
+from tests.report_fixtures import findings_for
+from tests.walk_fixtures import walk_to_a_close
 from settings import DEFAULT_CONFIG, VALID_PHASES, VALID_STATUSES, VALID_VERDICTS
 
 
 ENVELOPE_KEYS = {"schema", "schema_version", "ok"}
 TASK_SUMMARY_KEYS = {"task_id", "repo", "status", "current_phase", "deploy_intent",
-                     "created", "updated"}
+                     "created", "updated", "verified"}
 GATE_KEYS = {"state", "kind", "next_phase", "reason", "approve_command",
              "send_back_command", "send_back_recommended"}
 LATEST_STEP_KEYS = {"step", "phase", "verdict", "recorded", "started", "artifact",
@@ -45,6 +48,7 @@ HISTORY_ENTRY_KEYS = {"step", "phase", "verdict", "routed_as", "timestamp", "art
 def sqlite_config(tmp_path, monkeypatch):
     """An isolated, already-initialised ledger and task folder."""
     monkeypatch.setattr(settings, "TASKS_DIR", tmp_path / "tasks")
+    monkeypatch.setattr(settings, "REGISTRY_PATH", tmp_path / "registry.yaml")
     monkeypatch.setattr(settings, "_db_connection", None)
     db_path = tmp_path / "relay.db"
     monkeypatch.setenv("RELAY_DB_PATH", str(db_path))
@@ -64,6 +68,8 @@ def start_task(task_id: str, config: dict) -> Path:
     task_dir.mkdir(parents=True)
     (task_dir / "brief.md").write_text("# Brief\n")
     assert commands.cmd_start(task_id, auto=False, config=config) == 0
+    if settings._sqlite_enabled(config):
+        give_a_checkout(task_id, config)
     return task_dir
 
 
@@ -71,7 +77,7 @@ def write_artifact(task_dir: Path, name: str, phase: str, step: int, verdict: st
                    extra_frontmatter: str = "") -> None:
     (task_dir / name).write_text(
         f"---\ntask_id: {task_dir.name}\nphase: {phase}\nstep: {step}\n"
-        f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n")
+        f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n{findings_for(verdict)}")
 
 
 def advance_to_architect(task_id: str, config: dict) -> Path:
@@ -115,7 +121,8 @@ class TestSchemas:
                                                  "phase_seconds", "parallel_gates",
                                                  "owner_notes", "builder_steps", "arbiter_rulings",
                                                  "follow_ups", "reroutes", "sizing", "sizing_history",
-                                                 "risk_hint", "sizing_judgments"}
+                                                 "risk_hint", "sizing_judgments", "close"}
+        assert payload["close"] is None
         assert set(payload["sizing"]) == {"size", "risky", "deploy", "note"}
         assert [entry["trigger"] for entry in payload["sizing_history"]] == [{"by": "start", "step": None}]
         assert (payload["risk_hint"], payload["sizing_judgments"]) == (None, [])
@@ -126,7 +133,7 @@ class TestSchemas:
         assert payload["interruptions"] == []
         assert (payload["arbiter_rulings"], payload["follow_ups"]) == ([], [])
         assert payload["schema"] == "relay.status"
-        assert payload["schema_version"] == 5
+        assert payload["schema_version"] == 6
         assert payload["ok"] is True
         assert set(payload["task"]) == TASK_SUMMARY_KEYS | {"next_step", "worktree_path",
                                                             "branch", "base"}
@@ -137,7 +144,7 @@ class TestSchemas:
     def test_gate_check_schema(self, sqlite_config):
         start_task("shape-gate", sqlite_config)
         payload = read_api.gate_check_payload("shape-gate", sqlite_config)
-        assert set(payload) == ENVELOPE_KEYS | {"task_id", "status", "current_phase",
+        assert set(payload) == ENVELOPE_KEYS | {"task_id", "status", "current_phase", "verified",
                                                  "latest_step", "gate", "approvals"}
         assert payload["schema"] == "relay.gate-check"
         assert set(payload["gate"]) == GATE_KEYS
@@ -158,7 +165,7 @@ class TestSchemas:
 
     def test_error_schema(self):
         payload = read_api.error_payload(read_api.ERROR_TASK_NOT_FOUND, "No run state for x.")
-        assert payload == {"schema": "relay.error", "schema_version": 5, "ok": False,
+        assert payload == {"schema": "relay.error", "schema_version": 6, "ok": False,
                            "error": {"code": "task_not_found", "message": "No run state for x."}}
 
     def test_approval_entry_schema(self, sqlite_config):
@@ -286,7 +293,7 @@ class TestGateStates:
 
     def test_closed_once_the_task_is_completed_or_abandoned(self, sqlite_config):
         start_task("gate-done", sqlite_config)
-        assert commands.cmd_override("gate-done", "done", sqlite_config) == 0
+        walk_to_a_close("gate-done", sqlite_config)
         assert self.gate("gate-done", sqlite_config)["state"] == "closed"
 
         start_task("gate-aborted", sqlite_config)
@@ -638,6 +645,7 @@ class TestCommandLine:
 
     def test_missing_ledger_fails_closed_as_a_json_error(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(settings, "TASKS_DIR", tmp_path / "tasks")
+        monkeypatch.setattr(settings, "REGISTRY_PATH", tmp_path / "registry.yaml")
         monkeypatch.setattr(settings, "_db_connection", None)
         monkeypatch.setenv("RELAY_DB_PATH", str(tmp_path / "missing.db"))
         config = dict(DEFAULT_CONFIG)
@@ -667,6 +675,7 @@ class TestCommandLine:
     def test_values_json_has_no_type_for_are_printed_as_text(self, tmp_path, monkeypatch, capsys):
         """Old run.yaml files hold YAML dates in places the API passes through."""
         monkeypatch.setattr(settings, "TASKS_DIR", tmp_path / "tasks")
+        monkeypatch.setattr(settings, "REGISTRY_PATH", tmp_path / "registry.yaml")
         task_dir = tmp_path / "tasks" / "old-task"
         task_dir.mkdir(parents=True)
         (task_dir / "run.yaml").write_text(
@@ -711,6 +720,7 @@ class TestFilesBackend:
     @pytest.fixture
     def files_config(self, tmp_path, monkeypatch):
         monkeypatch.setattr(settings, "TASKS_DIR", tmp_path / "tasks")
+        monkeypatch.setattr(settings, "REGISTRY_PATH", tmp_path / "registry.yaml")
         (tmp_path / "tasks").mkdir()
         config = dict(DEFAULT_CONFIG)
         config["human_gates"] = dict(DEFAULT_CONFIG["human_gates"])

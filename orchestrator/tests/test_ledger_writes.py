@@ -25,6 +25,7 @@ import run_state
 import settings
 from settings import VALID_PHASES, VALID_STATUSES, VALID_VERDICTS
 from tests.arbiter_fixtures import finish_arbiter
+from tests.report_fixtures import findings_for
 from tests.walk_fixtures import (  # noqa: F401  (config and files_config are fixtures)
     UP_TO_REVIEW, config, files_config, finish_step, start_on_files, task_at,
     the_arbiter_escalates,
@@ -135,7 +136,7 @@ def finish_files_step(task_id: str, config: dict, verdict: str, *, claimed_step:
     name = agents.artifact_name(latest["phase"], latest["step"], state)
     (settings.TASKS_DIR / task_id / name).write_text(
         f"---\ntask_id: {task_id}\nphase: {latest['phase']}\nstep: {claimed_step}\n"
-        f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n")
+        f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n{findings_for(verdict)}")
     return name
 
 
@@ -388,9 +389,13 @@ def _ledger_view(task_id: str) -> str:
         if event["event_type"] == db.EVENT_VERDICT_RECORDED:
             event["payload"] = {key: value for key, value in (event["payload"] or {}).items()
                                 if key != "duration_seconds"}
+        # Each task builds in a small repo of its own, whose commits differ, and a test run takes its time.
+        if event["event_type"] in (db.EVENT_BASE_CONFIRMED, db.EVENT_TEST_RUN, db.EVENT_RISK_HINT):
+            event["payload"] = {key: value for key, value in event["payload"].items()
+                                if key not in ("commit", "base_commit", "fork", "rules", "duration_seconds")}
     for entry in task["history"]:
         entry.pop("timestamp")
-    for key in ("task_id", "created", "updated"):
+    for key in ("task_id", "created", "updated", "worktree_path"):  # the path can hold a task's id by chance
         task.pop(key)
     return json.dumps([task, events, steps_rows(connection, task_id)]).replace(task_id, "<ID>")
 

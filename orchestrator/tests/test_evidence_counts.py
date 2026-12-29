@@ -72,15 +72,26 @@ class TestNoTestsOrNoReport:
         assert (run.outcome, run.exit_code, run.counts) == ("failed", 0, None)
         assert "did not write a readable report" in run.reason
 
-    def test_no_report_named_routes_as_today_and_says_counts_were_not_checked(self, config, repo):
+    def test_no_report_named_and_no_summary_stops_and_says_counts_were_not_checked(self, config, repo):
+        write_profile(repo, "true")
+        commit_all(repo)
         task_in_repo("unnamed", config, repo, UP_TO_BUILD)
         finish_step("unnamed", config, "ready-for-review")
         assert commands.cmd_next("unnamed", auto=False, config=config) == 0
         run = read_api.status_payload("unnamed", config)["test_runs"][-1]
-        assert (run["outcome"], run["counts_unchecked"]) == ("passed", "the profile names no test report")
-        assert ("counts unknown (the profile names no test report), so Relay could not check for 0 or "
-                "fewer tests") in evidence.summary(run)
-        assert current("unnamed", config) == ("in_progress", "reviewer")
+        assert (run["outcome"], run["counts_unchecked"]) == (
+            "not_counted", "the profile names no test report, and the output held no summary Relay knows")
+        assert "Relay could not tell how many ran, so this is not a pass" in evidence.summary(run)
+        assert current("unnamed", config) == ("in_progress", "builder")
+        assert read_api.gate_check_payload("unnamed", config)["gate"]["state"] == "waiting_on_owner"
+
+    def test_no_report_named_goes_on_when_the_output_says_how_many_ran(self, config, repo):
+        task_in_repo("counted", config, repo, UP_TO_BUILD)
+        finish_step("counted", config, "ready-for-review")
+        assert commands.cmd_next("counted", auto=False, config=config) == 0
+        run = read_api.status_payload("counted", config)["test_runs"][-1]
+        assert (run["outcome"], run["counts_source"], run["tests_run"]) == ("passed", "output", 1)
+        assert current("counted", config) == ("in_progress", "reviewer")
 
     def test_a_failing_run_with_no_tests_keeps_its_exit_code_reason(self, repo, tmp_path):
         write_profile(repo, EMPTY_REPORT + "; exit 4", "test_report: reports/junit.xml\n")
@@ -215,10 +226,10 @@ class TestTheOwnersAcceptanceOfACount:
         finish_step("count-ok", config, "approved")
         assert commands.cmd_next("count-ok", auto=False, config=config) == 0
         (cases_repo / "src.txt").write_text("same tests\n")
-        commit_all(cases_repo)
-        finish_step("count-ok", config, "pass")
+        finish_step("count-ok", config, "pass", f"commit: {commit_all(cases_repo)}\n")
         assert commands.cmd_next("count-ok", auto=False, config=config) == 0
-        assert current("count-ok", config) == ("in_progress", "security")
+        # It went on without asking: to the Reviewer, who has not seen the Tester's commit.
+        assert current("count-ok", config) == ("in_progress", "reviewer")
 
     def test_fewer_than_the_accepted_count_asks_again(self, config, cases_repo):
         task_in_repo("count-again", config, cases_repo, UP_TO_BUILD)

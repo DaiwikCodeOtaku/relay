@@ -9,6 +9,7 @@ exactly the changes listed in `_expected_events` and `_expected_run_yaml`.
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -137,6 +138,46 @@ def _without_the_approval_keys(payload: dict) -> dict:
                                      for approval in payload["approvals"]]}
 
 
+# (g) evidence gates, after the golden record: a close and Ops need proof, so
+#     the walk now builds in a small repo of its own. That adds the checkout's
+#     four fields and one `base_confirmed` event, makes each test run name a
+#     real commit, its count and the rules it ran under, and records a
+#     `release_decided` event with the move to Ops and with the close.
+#     `verified` and `close` say how a task closed.
+CHECKOUT_FIELDS = ("repo", "worktree_path", "base", "branch")
+CHECKOUT_LINE = re.compile(rf"^({'|'.join(CHECKOUT_FIELDS)}): .*$", re.MULTILINE)
+PROOF_IN_A_RUN = {"tests_run": 1, "counts_source": "output"}
+RELEASED_BY = {"security secure": db.RELEASE_OPS, "override done with a note": db.RELEASE_COMPLETED}
+
+
+def _run_as_recorded_then(run: dict, step: int) -> dict:
+    assert {key: run[key] for key in PROOF_IN_A_RUN} == PROOF_IN_A_RUN
+    assert len(run["commit"]) == 40 and len(run["rules"]) == 64
+    return {**{key: value for key, value in run.items() if key not in {*PROOF_IN_A_RUN, "rules"}},
+            "commit": f"c{step:03d}"}
+
+
+def _without_the_proof(action: dict) -> dict:
+    """The action as it was before proof was asked for, with what proof adds
+    checked here."""
+    task, name = action["status"]["task"], action["action"]
+    closed = name in ("override done with a note", "note")
+    assert (task["verified"], action["gate_check"]["verified"]) == ((True, True) if closed else (None, None)), name
+    released = [event["payload"]["decision"] for event in action["events"]
+                if event["event_type"] == db.EVENT_RELEASE_DECIDED]
+    assert released == ([RELEASED_BY[name]] if name in RELEASED_BY else []), name
+    events = [{**event, "payload": _run_as_recorded_then(event["payload"], event["step"])}
+              if event["event_type"] == db.EVENT_TEST_RUN else event for event in action["events"]
+              if event["event_type"] not in (db.EVENT_RELEASE_DECIDED, db.EVENT_BASE_CONFIRMED)]
+    status = {key: value for key, value in action["status"].items() if key != "close"}
+    status["task"] = {**{key: value for key, value in task.items() if key != "verified"},
+                      **dict.fromkeys(CHECKOUT_FIELDS)}
+    status["test_runs"] = [_run_as_recorded_then(run, run["step"]) for run in status["test_runs"]]
+    return {**action, "events": events, "status": status,
+            "gate_check": {key: value for key, value in action["gate_check"].items() if key != "verified"},
+            "run_yaml": CHECKOUT_LINE.sub(r"\1: null", action["run_yaml"])}
+
+
 def _a_builder_reported_ready(action: dict) -> bool:
     return any(event["event_type"] == db.EVENT_VERDICT_RECORDED and event["phase"] == "builder"
                and event["verdict"] == "ready-for-review" for event in action["events"])
@@ -149,7 +190,7 @@ def test_the_walk_matches_the_golden_record_except_the_listed_changes(tmp_path, 
         RAW_INSERT, SEND_BACK]
     assert [action["action"] for action in fresh] == [action["action"] for action in golden]
     assert sum(map(_a_builder_reported_ready, fresh)) >= 2
-    for now, then in zip(fresh, golden):
+    for now, then in zip(map(_without_the_proof, fresh), golden):
         name = then["action"]
         events, status = _without_the_sizing_upgrade(now)
         hints = [event for event in now["events"] if event["event_type"] == db.EVENT_RISK_HINT]
@@ -158,12 +199,12 @@ def test_the_walk_matches_the_golden_record_except_the_listed_changes(tmp_path, 
         assert now["steps"] == then["steps"], name
         assert now["retries"] == then["retries"], name
         # The golden walk predates origin tags. Its reports keep their original routes.
-        expected_status = {**then["status"], "schema_version": 5, "reroutes": [],
+        expected_status = {**then["status"], "schema_version": 6, "reroutes": [],
                            "history": [{**entry, "routed_as": None}
                                        for entry in then["status"]["history"]]}
         assert _without_the_approval_keys(status) == expected_status, name
         gate_check = _without_the_approval_keys(now["gate_check"])
-        assert gate_check == {**then["gate_check"], "schema_version": 5}, name
+        assert gate_check == {**then["gate_check"], "schema_version": 6}, name
         assert now["run_yaml"] == _expected_run_yaml(then), name
         assert now["dispatched"] == then["dispatched"], name
         assert events == _expected_events(then), name

@@ -8,9 +8,11 @@ Thanks for taking a look. Relay is a small, opinionated tool, so the best first 
 git clone https://github.com/netdevjamie/relay.git
 cd relay
 python3 -m venv .venv
-.venv/bin/pip install -r orchestrator/requirements.txt pytest
-.venv/bin/pytest -q orchestrator/tests tools/tests
+.venv/bin/pip install -r orchestrator/requirements.txt pytest pytest-xdist
+.venv/bin/pytest -q -n 4 orchestrator/tests tools/tests
 ```
+
+`-n 4` runs the tests in four processes and comes from `pytest-xdist`; in one process they can take over half an hour. When Relay runs this repo's own tests it uses the command in `.relay/profile.yaml`, with the `python3` on your `PATH`, so that Python needs `pytest`, `pytest-xdist` and `pyyaml` too.
 
 The suite needs Python 3.11 or newer. If `python3 --version` says older, make the venv with a newer one, such as `python3.12 -m venv .venv`.
 

@@ -33,6 +33,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+import audit_ledger
 import db
 import run_state
 from evidence import is_full_commit_id
@@ -99,7 +100,8 @@ def _shown(name: str) -> str:
 
 def _git(repo_path, *args: str) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(["git", *args], cwd=str(repo_path), capture_output=True, text=True,
+        return subprocess.run(["git", *args], cwd=str(repo_path), env=audit_ledger.git_environment(),
+                              capture_output=True, text=True,
                               errors="surrogateescape")
     except OSError:
         return None
@@ -193,7 +195,7 @@ def ls_remote_heads(repo_path, remote: str) -> dict[str, str] | None:
         asking = subprocess.Popen(["git", "ls-remote", "--heads", remote], cwd=str(repo_path),
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, errors="surrogateescape",
-                                  start_new_session=True, env={**os.environ, **NO_PROMPT_ENV})
+                                  start_new_session=True, env={**audit_ledger.git_environment(), **NO_PROMPT_ENV})
     except OSError:
         return None
     try:

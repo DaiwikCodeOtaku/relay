@@ -13,8 +13,10 @@ import timing
 import arbiter
 import arbiter_record
 import db
+import door
 import finding_origin
 import project_profile
+import release_record
 import risk_record
 import settings
 import sizing
@@ -26,7 +28,8 @@ from routing import (
     GATE_APPROVAL, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE, GATE_BLOCKED,
     GATE_APPROVAL_OUTDATED, GATE_DEPLOY_APPROVAL, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED, ROUTE_ADVANCE, ROUTE_COMPLETE,
     ROUTE_COMPLETE_SKIPPING_OPS, ROUTE_RETRY_LIMIT, SEND_BACK_GATE_KINDS, VERDICTS_RELAY_TESTS,
-    _deploy_flag, decide_routing, fix_round_summary,
+    GATE_NOT_VERIFIED, GATE_REPORT_UNCLEAR, ROUTE_TEST_FIRST, _deploy_flag, decide_open_ops, decide_routing,
+    fix_round_summary,
 )
 from recorded_runs import is_test_command_confirmed, latest_test_run, read_test_runs
 from owner_notes import read_owner_notes
@@ -48,7 +51,7 @@ from owner_notes import read_owner_notes
 # means, is a new schema_version. What each version changed is in the
 # version table in docs/json-api.md.
 
-JSON_SCHEMA_VERSION = 5
+JSON_SCHEMA_VERSION = 6
 
 GATE_READY = "ready"                        # `relay next` will move on without the owner
 GATE_WAITING_ON_AGENT = "waiting_on_agent"  # the current step has no verdict yet
@@ -173,7 +176,8 @@ def _gate(state_name: str, reason: str, *, kind: str | None = None,
           send_back_command: str | None = None, send_back_recommended: bool = False,
           fix_rounds: dict | None = None, time_limit: dict | None = None,
           arbiter_ruling: dict | None = None, review_loops: int | None = None,
-          reroute: dict | None = None) -> dict:
+          reroute: dict | None = None, missing: tuple[str, ...] = (),
+          accept_tests: dict | None = None) -> dict:
     """`fix_rounds` says how many fix rounds have run, at a fix_rounds gate
     left standing from before the Arbiter (routing.fix_round_summary);
     `time_limit` describes the stop, where a role's time limit stopped it;
@@ -181,7 +185,9 @@ def _gate(state_name: str, reason: str, *, kind: str | None = None,
     words), at a gate its step stopped at; `review_loops` is how many ran on
     this plan, where the retry limit stopped a route the Arbiter would have
     taken; `reroute` is the report routed on its introduced findings alone
-    (finding_origin.Reroute.as_record; each logged text the role's words).
+    (finding_origin.Reroute.as_record; each logged text the role's words);
+    `missing` is what a verified close still needs, and `accept_tests` the
+    run of changed tests that is only waiting for the owner's acceptance.
     Each is there only at its own gate: every other gate reads exactly as it
     did before them."""
     gate = {"state": state_name, "kind": kind, "next_phase": next_phase,
@@ -198,7 +204,35 @@ def _gate(state_name: str, reason: str, *, kind: str | None = None,
         gate["review_loops"] = review_loops
     if reroute:
         gate["reroute"] = reroute
+    if missing:
+        gate["missing"] = list(missing)
+    if accept_tests:
+        gate["accept_tests"] = accept_tests
     return gate
+
+
+# The phases whose finished step can lead to the close or to Ops.
+DOOR_PHASES = ("reviewer", "tester", "security", "ops", ARBITER)
+
+
+def look_for_routing(task_id: str, state: dict, phase: str, step: int | None, verdict: str | None, judgment,
+                     config: dict, *, ask_again: bool = False):
+    """Where the task stands at the door (door.look), for the decision after
+    this step; None where no decision can reach it. `relay next` and this
+    read API both decide with it."""
+    if phase not in DOOR_PHASES:
+        return None
+    return door.look(task_id, state, config, phase=phase, step=step, verdict=verdict,
+                     sizing=judgment.after if judgment is not None else None, ask_again=ask_again)
+
+
+def why_the_report_is_unclear(task_id: str, state: dict, phase: str, step: int | None, verdict: str,
+                              artifact: str | None, config: dict) -> str | None:
+    """Why a report cannot be acted on as it is written, or None: it does
+    not say what it found, contradicts itself, or names another commit than
+    the one it was handed."""
+    return (finding_origin.problem_with_step(task_id, phase, verdict, artifact)
+            or door.commit_problem(task_id, state, config, phase, step))
 
 
 def _records_for_step(task_id: str, state: dict, latest_step: dict, config: dict) -> dict:
@@ -244,7 +278,13 @@ def _records_for_step(task_id: str, state: dict, latest_step: dict, config: dict
                                    if latest_step["phase"] in ("tester", ARBITER) else None),
             "security_report_waiting": (
                 latest_step["phase"] == "reviewer" and parallel_gates.waiting_report(
-                    task_id, state, latest_step["step"], config) is not None)}
+                    task_id, state, latest_step["step"], config) is not None),
+            "report_problem": why_the_report_is_unclear(
+                task_id, state, latest_step["phase"], latest_step["step"],
+                reroute.routed_as if reroute else latest_step["verdict"], latest_step["artifact"], config),
+            "look": look_for_routing(task_id, state, latest_step["phase"], latest_step["step"],
+                                     reroute.routed_as if reroute else latest_step["verdict"], judgment,
+                                     config)}
 
 
 def _decided(state: dict, latest_step: dict, records: dict, config: dict) -> dict:
@@ -262,7 +302,8 @@ def _decided(state: dict, latest_step: dict, records: dict, config: dict) -> dic
                               judgment=records["judgment"], reroute=reroute,
                               origins_not_read=records["origins_not_read"],
                               security_stands_at=records["security_stands_at"],
-                              security_report_waiting=records["security_report_waiting"])
+                              security_report_waiting=records["security_report_waiting"],
+                              report_problem=records["report_problem"], look=records["look"])
     return {"decision": decision, "test_run": records["test_run"], "latest_step": latest_step,
             "loop_counts": records["loop_counts"]}
 
@@ -308,8 +349,8 @@ def read_gate(task_id: str, state: dict, latest_step: dict | None, config: dict)
     gate, as it was before `relay next` stopped it) or, failing that, a
     paused one."""
     status = state.get("status")
-    if status in ("completed", "abandoned"):
-        return _gate(GATE_CLOSED, f"Task is {status}.")
+    if status in release_record.CLOSED_STATUSES:
+        return _gate(GATE_CLOSED, f"Task is {release_record.of_task(task_id, state, config).words}.")
     if status == "blocked" and latest_step:
         stop = _time_limit_stop_of(task_id, latest_step, config)
         if stop:
@@ -322,6 +363,10 @@ def read_gate(task_id: str, state: dict, latest_step: dict | None, config: dict)
     if latest_step is None or latest_step["verdict"] is None:
         if status == "blocked":
             return _paused_gate()
+        if latest_step and door.ops_step_without_proof(task_id, state, config) is not None:
+            decision = decide_open_ops(state, config, door.look(task_id, state, config))
+            return _gate_for_decision(task_id, state, {"decision": decision, "latest_step": latest_step,
+                                                       "loop_counts": None}, config)
         phase = latest_step["phase"] if latest_step else state.get("current_phase")
         return _gate(GATE_WAITING_ON_AGENT, f"No verdict from {phase} yet.")
 
@@ -405,7 +450,7 @@ def _gate_for_decision(task_id: str, state: dict, decided: dict, config: dict) -
     reroute = decision.reroute.as_record() if decision.reroute else None
     if decision.outcome in (ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS):
         return _gate(GATE_READY, decision.reason, next_phase="done", reroute=reroute)
-    if decision.outcome == ROUTE_ADVANCE:
+    if decision.outcome in (ROUTE_ADVANCE, ROUTE_TEST_FIRST):
         return _gate(GATE_READY, decision.reason, next_phase=decision.next_phase, reroute=reroute)
 
     approve_command = None
@@ -416,6 +461,7 @@ def _gate_for_decision(task_id: str, state: dict, decided: dict, config: dict) -
         approve_command = f"{_CLI_CMD} override {task_id} done"
     elif decision.gate_kind == GATE_ARBITER_NEEDS_OWNER and decision.next_phase:
         approve_command = f"{_CLI_CMD} override {task_id} {decision.next_phase}"
+    accept_tests = _run_to_accept(task_id, config) if decision.accepts_tests else None
     if decision.gate_kind in SEND_BACK_GATE_KINDS:
         send_back_command = f"{_CLI_CMD} send-back {task_id}"
     fix_rounds = fix_round_summary(state) if decision.lists_fix_rounds else None
@@ -428,12 +474,21 @@ def _gate_for_decision(task_id: str, state: dict, decided: dict, config: dict) -
                  arbiter_ruling=_arbiter_details(decided["latest_step"], decision) if has_ruling else None,
                  review_loops=(decided["loop_counts"].review_loops_since_replan
                                if decision.lists_review_loops else None),
-                 reroute=reroute)
+                 reroute=reroute, missing=decision.missing, accept_tests=accept_tests)
     if approve_command:
         logged = finding_origin.clean_pass_follow_ups_at_gate(task_id, decided["latest_step"], config)
         if logged:
             gate["pre_existing_follow_ups"] = logged
     return gate
+
+
+def _run_to_accept(task_id: str, config: dict) -> dict:
+    """The run the owner is asked to accept: its commit, and what changed
+    about the tests since the base."""
+    run = read_test_runs(task_id, config)[-1]
+    return {key: run.get(key) for key in ("commit", "command", "base_command", "command_differs_from_base",
+                                          "test_report", "tests_run", "harness_changed", "harness_unchecked",
+                                          "tests_drop")}
 
 
 def read_approvals(task_id: str, config: dict) -> list[dict]:
@@ -493,11 +548,15 @@ def read_interruptions(task_id: str, config: dict) -> list[dict]:
             if event["event_type"] == db.EVENT_SLEPT_DURING_STEP]
 
 
-def _task_summary(task_id: str, state: dict) -> dict:
+def _task_summary(task_id: str, state: dict, close: "release_record.Close") -> dict:
+    """`status` says `closed_unverified` for a task the owner closed without
+    proof; `verified` is true, false, or null where there is nothing to say
+    (open, aborted, or closed with no record of the proof)."""
     return {
         "task_id": state.get("task_id", task_id),
         "repo": state.get("repo"),
-        "status": state.get("status"),
+        "status": close.status if state.get("status") is not None else None,
+        "verified": close.verified,
         "current_phase": state.get("current_phase"),
         "deploy_intent": bool(state.get("deploy_intent")),
         "created": _timestamp_or_none(state.get("created")),
@@ -540,7 +599,8 @@ def status_payload(task_id: str, config: dict) -> dict:
                 "artifact": (artifacts.get(entry.get("step"))
                              if isinstance(entry.get("step"), int) else None)}
                for entry in state.get("history") or [] if isinstance(entry, dict)]
-    task = _task_summary(task_id, state)
+    close = release_record.of_task(task_id, state, config)
+    task = _task_summary(task_id, state, close)
     task.update({"next_step": state.get("next_step"), "worktree_path": state.get("worktree_path"),
                  "branch": state.get("branch"), "base": state.get("base")})
     test_runs = read_test_runs(task_id, config)
@@ -557,6 +617,7 @@ def status_payload(task_id: str, config: dict) -> dict:
         "history": history,
         "latest_step": latest_step,
         "gate": gate,
+        "close": close.as_record(),
         "approvals": read_approvals(task_id, config),
         "test_runs": test_runs,
         "interruptions": read_interruptions(task_id, config),
@@ -596,9 +657,11 @@ def gate_check_payload(task_id: str, config: dict) -> dict:
     """`relay gate-check <task> --json`: is this task waiting, and on whom?"""
     state = _require_state(task_id, config)
     latest_step = read_latest_step(task_id, state, config)
+    close = release_record.of_task(task_id, state, config)
     return _envelope("relay.gate-check", {
         "task_id": state.get("task_id", task_id),
-        "status": state.get("status"),
+        "status": close.status if state.get("status") is not None else None,
+        "verified": close.verified,
         "current_phase": state.get("current_phase"),
         "latest_step": latest_step,
         "gate": read_gate(task_id, state, latest_step, config),
@@ -626,11 +689,17 @@ def _latest_step_in_brief(latest_step: dict | None) -> dict | None:
 def list_payload(config: dict) -> dict:
     """`relay list --json`: every task, with its gate in brief."""
     tasks = []
-    for task_id, state in _all_task_states(config):
+    states = _all_task_states(config)
+    if _sqlite_enabled(config):
+        closes = release_record.closes(get_db_connection(),
+                                       {task_id: str(state.get("status")) for task_id, state in states})
+    else:
+        closes = {task_id: release_record.of_task(task_id, state, config) for task_id, state in states}
+    for task_id, state in states:
         latest_step = read_latest_step(task_id, state, config)
         gate = read_gate(task_id, state, latest_step, config)
         stopped = gate["kind"] == GATE_RETRY_LIMIT
-        tasks.append({**_task_summary(task_id, state),
+        tasks.append({**_task_summary(task_id, state, closes[task_id]),
                       "gate_state": gate["state"], "gate_kind": gate["kind"],
                       "automatic_rounds": ((state.get("retries") or {}).get(gate["next_phase"], 0)
                                            if stopped else None),

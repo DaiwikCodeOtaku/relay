@@ -281,8 +281,8 @@ def test_override_and_send_back_check_the_base_before_launching(remote, config, 
     assert commands.cmd_override("t", "builder", config) == 1
     assert TWIN_REFUSAL in capsys.readouterr().out
     assert launched == ["designer"]
-    assert commands.cmd_override("t", "done", config) == 0
-    assert run_state.load_run_state("t", config)["status"] == "completed"
+    assert commands.cmd_override("t", "done", config, note="It can wait.", unverified=True) == 0
+    assert read_api.status_payload("t", config)["task"]["status"] == "closed_unverified"
 
 
 def test_an_older_relay_reads_a_ledger_with_base_confirmed_rows(remote, config, launched):

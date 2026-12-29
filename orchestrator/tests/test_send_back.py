@@ -26,6 +26,7 @@ import commands
 from tests.arbiter_fixtures import stand_at_the_gate
 from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
     UP_TO_REVIEW, config, events_of_type, finish_step, task_at, the_arbiter_escalates,
+    walk_to_a_close,
 )
 
 
@@ -237,7 +238,7 @@ class TestSendBackRefusals:
         assert (code, "No run state for no-such-task." in out) == (1, True)
 
         task_at("done", config, [])
-        assert commands.cmd_override("done", "done", config) == 0
+        walk_to_a_close("done", config)
         code, out = self.refused("done", config, capsys)
         assert (code, "already completed" in out) == (1, True)
 
@@ -304,7 +305,7 @@ class TestCommandLine:
         next returned its code instead of exiting."""
         task_at("shut", config, [])
         if close == "override":
-            assert commands.cmd_override("shut", "done", config) == 0
+            walk_to_a_close("shut", config)
         else:
             assert commands.cmd_abort("shut", config) == 0
         before = run_state.load_run_state("shut", config)

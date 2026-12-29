@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import audit_ledger
 import db
+import release_record
 import settings
 from printable import printable
 
@@ -51,10 +52,21 @@ def query(conn, args):
     return conn.execute(select + " ORDER BY a.task_id" + (", e.event_id, e.kind" if args.exceptions else ""), params)
 
 
-def render(cursor, fmt):
+def with_closes(conn, cursor):
+    """The register with how each task was closed: a close without proof
+    must not read as finished, or as a plain abort. (columns, rows)"""
     columns = [col[0] for col in cursor.description]
+    rows = [tuple(row) for row in cursor]
+    at = columns.index("task_id")
+    status = dict(conn.execute("SELECT task_id, status FROM tasks").fetchall())
+    closes = release_record.closes(conn, {row[at]: status[row[at]] for row in rows})
+    return (columns + ["closed_as", "close_reason"],
+            [row + (closes[row[at]].words, closes[row[at]].reason) for row in rows])
+
+
+def render(columns, cursor, fmt):
     if fmt == "json":
-        print(json.dumps([dict(row) for row in cursor], indent=2))
+        print(json.dumps([dict(zip(columns, row)) for row in cursor], indent=2))
     elif fmt == "csv":
         writer = csv.writer(sys.stdout)
         writer.writerow(columns)
@@ -76,6 +88,8 @@ def _approve(conn, task_id, seen_head=None) -> tuple[str | None, str | None, str
         task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         if task is None:
             return f"Unknown task: {task_id}", None, None
+        if _closed_without_proof(conn, task):
+            return f"{task_id} is {release_record.NOT_VERIFIED_WORDS}, so it takes no approval.", None, None
         head, actor = audit_ledger.identity(task["worktree_path"])
         if not head:
             return "The task has no checkout with a commit to approve.", None, None
@@ -84,6 +98,11 @@ def _approve(conn, task_id, seen_head=None) -> tuple[str | None, str | None, str
         db.record_approval(conn, task_id, phase=task["current_phase"], next_phase=None,
                            method="signoff", identity=(head, actor), seen_head=seen_head)
     return None, head, actor
+
+
+def _closed_without_proof(conn, task) -> bool:
+    close = release_record.closes(conn, {task["task_id"]: task["status"]})[task["task_id"]]
+    return close.status == release_record.CLOSED_UNVERIFIED
 
 
 def approve(conn, task_id, seen_head=None) -> str | None:
@@ -104,6 +123,8 @@ def record_release(conn, args):
         task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         if task is None:
             raise ValueError(f"Unknown task: {task_id}")
+        if _closed_without_proof(conn, task):
+            raise ValueError(f"{task_id} is {release_record.NOT_VERIFIED_WORDS}, so it takes no release record.")
         head, actor = audit_ledger.identity(task["worktree_path"])
         if not head:
             raise ValueError("A checkout with a commit is required.")
@@ -182,7 +203,7 @@ def run(argv):
             else:
                 conn.execute("BEGIN")
                 if command == "audit":
-                    render(query(conn, args), args.format)
+                    render(*with_closes(conn, query(conn, args)), args.format)
                 elif command == "verify-chain":
                     result = audit_ledger.verify(conn)
                     print(f"Verified {result['events']} events. Last hash: {result['event_hash'] or 'empty'}")

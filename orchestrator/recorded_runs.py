@@ -3,6 +3,7 @@ step (via evidence.py), reading recorded runs back, and whether the owner
 has accepted a changed test command.
 """
 
+import itertools
 from pathlib import Path
 
 import base_trust
@@ -95,7 +96,54 @@ def ensure_test_run(task_id: str, state: dict, phase: str, verdict: str, step,
     if (phase, verdict) not in VERDICTS_RELAY_TESTS or not _sqlite_enabled(config):
         return None
     step = step if isinstance(step, int) else None
-    recorded = latest_test_run(task_id, config, step)
+    return _run_or_reuse(task_id, state, phase, step, config, latest_test_run(task_id, config, step))
+
+
+# Outcomes that a second run at the same commit is not asked about.
+_CONCLUSIVE = (evidence.OUTCOME_PASSED, evidence.OUTCOME_FAILED, evidence.OUTCOME_TIMED_OUT,
+               evidence.OUTCOME_NOT_COUNTED)
+
+
+def stands_for_the_checkout(run: dict | None, state: dict) -> bool:
+    """True when a recorded run says what a new one at the task's checkout
+    would be asked: same commit, same base rules, nothing uncommitted."""
+    work_dir = _task_cwd(state)
+    if not run or run.get("outcome") not in _CONCLUSIVE or not work_dir or not Path(work_dir).is_dir():
+        return False
+    try:
+        return (evidence.is_current(run, Path(work_dir), base_trust.trusted_commit(state))
+                and not evidence.uncommitted_changes(Path(work_dir)))
+    except evidence.GitCannotSay:
+        return False
+
+
+def run_for_the_checkout(task_id: str, state: dict, phase: str, step: int | None, config: dict) -> dict | None:
+    """Relay's run of the tests on the commit the checkout is on now: the
+    task's latest one when it still stands for it, whatever step it was made
+    for, else a new one recorded under this step."""
+    if not _sqlite_enabled(config):
+        return None
+    runs = read_test_runs(task_id, config)
+    return _run_or_reuse(task_id, state, phase, step, config, runs[-1] if runs else None)
+
+
+def _unused_log(task_id: str, step: int | None, config: dict) -> Path:
+    """Where this run's output goes: `03-test-run.log`, then
+    `03-test-run-2.log`, so that no run writes over an earlier one's. The
+    logs beside it (evidence._log_beside) take their names from it."""
+    folder = settings.TASKS_DIR / task_id
+    recorded = {run.get("log") for run in read_test_runs(task_id, config)}
+    first = f"{step:02d}-test-run" if step is not None else "test-run"
+    for stem in itertools.chain([first], (f"{first}-{number}" for number in itertools.count(2))):
+        log = folder / f"{stem}.log"
+        if log.name not in recorded and not log.exists():
+            return log
+
+
+def _run_or_reuse(task_id: str, state: dict, phase: str, step: int | None, config: dict,
+                  recorded: dict | None) -> dict | None:
+    """`recorded` when it still stands for the checkout; else a new run,
+    recorded under this step."""
     work_dir = _task_cwd(state)
     base_commit = base_trust.trusted_commit(state)
     if not work_dir or not Path(work_dir).is_dir():
@@ -105,15 +153,12 @@ def ensure_test_run(task_id: str, state: dict, phase: str, verdict: str, step,
     elif base_trust.has_base(state) and base_commit is None:
         run = evidence.not_run(base_trust.NO_TRUSTED_COMMIT)
     else:
-        worktree = Path(work_dir)
-        conclusive = (evidence.OUTCOME_PASSED, evidence.OUTCOME_FAILED, evidence.OUTCOME_TIMED_OUT)
-        if (recorded and recorded.get("outcome") in conclusive
-                and recorded.get("commit") == evidence.head_commit(worktree)
-                and not evidence.uncommitted_changes(worktree)):
+        if stands_for_the_checkout(recorded, state):
             return recorded
+        worktree = Path(work_dir)
         print(f"  Running the repo's tests (Relay's own run)...")
-        log_name = f"{step:02d}-test-run.log" if step is not None else "test-run.log"
-        run = evidence.run_tests(worktree, settings.TASKS_DIR / task_id / log_name, base_commit=base_commit,
+        log = _unused_log(task_id, step, config)
+        run = evidence.run_tests(worktree, log, base_commit=base_commit,
                                  timeout_seconds=config.get("test_timeout_seconds",
                                                             evidence.DEFAULT_TIMEOUT_SECONDS),
                                  earlier_runs=read_test_runs(task_id, config))
@@ -137,6 +182,6 @@ def _test_run_prompt(task_id: str, test_run: dict | None, next_phase: str) -> st
             text += f"\n{test_run['reason']}"
         if log:
             text += f"\n\nEnd of the output:\n{evidence.log_tail(log)}"
-    elif test_run.get("outcome") == evidence.OUTCOME_NOT_RUN:
+    elif test_run.get("outcome") in evidence.UNPROVEN_OUTCOMES:
         text += "\nThere is no recorded run to rely on: run the tests yourself and say so."
     return text

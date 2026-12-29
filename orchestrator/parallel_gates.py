@@ -73,8 +73,11 @@ def _clean_commit(state: dict) -> tuple[str | None, str | None]:
     commit = evidence.head_commit(Path(cwd))
     if not commit:
         return None, "Relay could not read the checkout's commit"
-    if evidence.uncommitted_changes(Path(cwd)):
-        return None, "the checkout has uncommitted changes"
+    try:
+        if evidence.uncommitted_changes(Path(cwd)):
+            return None, "the checkout has uncommitted changes"
+    except evidence.GitCannotSay:
+        return None, "git could not say whether the checkout has uncommitted changes"
     return commit, None
 
 

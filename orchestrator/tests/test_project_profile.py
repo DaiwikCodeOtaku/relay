@@ -334,7 +334,7 @@ class TestProfileCommand:
         payload = json.loads(captured.out)
         assert code == 0
         assert set(payload) == self.PAYLOAD_KEYS
-        assert (payload["schema"], payload["schema_version"], payload["ok"]) == ("relay.profile", 5, True)
+        assert (payload["schema"], payload["schema_version"], payload["ok"]) == ("relay.profile", 6, True)
         assert (payload["found"], payload["valid"]) == (True, True)
         assert payload["profile"] == FULL_PROFILE
         assert payload["profile_path"] == str(tmp_path / ".relay" / "profile.yaml")

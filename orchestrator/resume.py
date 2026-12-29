@@ -18,7 +18,9 @@ import base_trust
 import commands
 import db
 import doctor
+import door
 import read_api
+import release_record
 import running
 import settings
 from read_api import GATE_CLOSED, GATE_WAITING_ON_AGENT, GATE_WAITING_ON_OWNER, TaskNotFound, read_latest_step
@@ -31,12 +33,12 @@ MOST_STEPS_IN_ONE_RUN = 60
 MOST_SECONDS_TO_STOP = 30
 
 
-def _refusal(task_id: str, state: dict | None, step: dict | None) -> str | None:
+def _refusal(task_id: str, state: dict | None, step: dict | None, config: dict) -> str | None:
     """Why the open step cannot be started again, or None when it can."""
     if not state:
         return f"No run state for {task_id}. Start it with '{_CLI_CMD} start'."
-    if state.get("status") in ("completed", "abandoned"):
-        return f"Task {task_id} is {state['status']}. There is nothing to resume."
+    if state.get("status") in release_record.CLOSED_STATUSES:
+        return f"Task {task_id} is {release_record.of_task(task_id, state, config).words}. There is nothing to resume."
     if state.get("status") == "blocked":
         return (f"Task {task_id} is stopped and waits for your decision. "
                 f"See the choices with '{_CLI_CMD} card {task_id}'.")
@@ -45,6 +47,11 @@ def _refusal(task_id: str, state: dict | None, step: dict | None) -> str | None:
     if step["verdict"] is not None:
         return (f"Step {step['step']} ({step['phase']}) already has its report. "
                 f"Run '{_CLI_CMD} next {task_id}'.")
+    if step["phase"] == "ops" and not _sqlite_enabled(config):
+        return f"Ops does not start without proof, and {door.FILES_BACKEND}."
+    if step["phase"] == "ops" and door.ops_step_without_proof(task_id, state, config) is not None:
+        return (f"Ops was started before Relay had proof for it. '{_CLI_CMD} next {task_id}' gets the proof, then "
+                f"hands out the same step.")
     checkout = _task_cwd(state)
     if checkout and not Path(checkout).is_dir():
         restore = doctor.restore_checkout(_resolve_repo_path(state.get("repo")), checkout, state.get("branch"))
@@ -63,7 +70,7 @@ def cmd_resume(task_id: str, config: dict, auto: bool) -> int:
     Returns the exit code."""
     state = load_run_state(task_id, config)
     step = read_latest_step(task_id, state, config) if state else None
-    refusal = _refusal(task_id, state, step)
+    refusal = _refusal(task_id, state, step, config)
     if refusal:
         print(f"Not resumed: {refusal}")
         return 1
@@ -78,7 +85,14 @@ def cmd_resume(task_id: str, config: dict, auto: bool) -> int:
         print(f"  '{_CLI_CMD} override {task_id} {phase}' hands {phase} a new step instead.")
         return 1
     if _sqlite_enabled(config):
-        db.record_step_resumed(get_db_connection(), task_id, phase=phase, step=number, auto=auto)
+        try:
+            with db.transaction(get_db_connection()):
+                proof = (door.proof(door.look(task_id, state, config), door.OPS, how="resume")
+                         if phase == "ops" else None)
+                db.record_step_resumed(get_db_connection(), task_id, phase=phase, step=number, auto=auto,
+                                       proof=proof)
+        except (door.Refused, db.NotProven) as refused:
+            return commands._say_not_proven(task_id, "go on in Ops", refused)
     print(f"Resuming step {number} ({phase}) of {task_id}. Same step, same prompt.")
     return agents.invoke_agent(phase, task_id, prompt, config, auto, cwd=_task_cwd(state), step=number)
 

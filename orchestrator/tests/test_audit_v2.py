@@ -269,8 +269,9 @@ def test_automatic_close_checks_live_head(ledger, relay, repo, tmp_path):
     folder.mkdir(parents=True)
     report = "01-ops.md"
     (folder / report).write_text("---\nphase: ops\nstep: 1\nverdict: deployed\n---\n")
-    db.record_dispatch(ledger, "change", phase="ops", step=1, artifact_filename=report, created_at=db._now())
-    with ledger:
+    with ledger:  # an Ops step an older Relay opened: this one opens none without its proof
+        ledger.execute("INSERT INTO steps (task_id, step, phase, artifact_filename, created_at) "
+                       "VALUES ('change', 1, 'ops', ?, ?)", (report, db._now()))
         ledger.execute("UPDATE tasks SET current_phase='ops'")
     assert new in relay("next", "change", success=False)
     assert ledger.execute("SELECT status FROM tasks").fetchone()[0] == "in_progress"

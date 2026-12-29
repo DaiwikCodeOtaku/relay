@@ -97,6 +97,7 @@ def test_a_phase_with_no_role_file_is_refused_under_auto_before_claude_runs(
 # ---------------------------------------------------------------------------
 
 def test_override_dispatches_a_stopped_phase_again(config, monkeypatch):  # noqa: F811
+    config["parallel_gates"] = False                        # one role: with a checkout, Security would run beside it
     task_at(TASK, config, UP_TO_REVIEW[:2])                 # the Builder is running
     finish_step(TASK, config, "ready-for-review")
     ran = record_commands(monkeypatch, returncode=1)

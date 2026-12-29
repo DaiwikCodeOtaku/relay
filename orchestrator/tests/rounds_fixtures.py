@@ -17,6 +17,8 @@ import settings
 from settings import DEFAULT_CONFIG
 from tests.arbiter_fixtures import finish_arbiter
 from tests.cli_edge import run_relay
+from tests.git_fixtures import git
+from tests.report_fixtures import findings_for
 from tests.walk_fixtures import UP_TO_REVIEW, finish_step, task_at
 
 
@@ -40,6 +42,10 @@ def reviewer_asks_for_changes(task_id: str, config: dict) -> None:
 
 
 def builder_finishes(task_id: str, config: dict) -> None:
+    """A Builder's round leaves a commit, so what was said of the last one no longer stands."""
+    checkout = run_state.load_run_state(task_id, config).get("worktree_path")
+    if checkout:
+        git(checkout, "commit", "-q", "--allow-empty", "-m", "a round of fixes")
     finish_step(task_id, config, "ready-for-review")
     next_(task_id, config)
 
@@ -83,7 +89,7 @@ def files_backend_task_in_review(task_id: str, tmp_path, monkeypatch):
         phase, step = state["history"][-1]["phase"], state["history"][-1]["step"]
         (settings.TASKS_DIR / task_id / agents.artifact_name(phase, step, state)).write_text(
             f"---\ntask_id: {task_id}\nphase: {phase}\nstep: {step}\n"
-            f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n")
+            f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n{findings_for(verdict)}")
         next_(task_id, files_config)
 
     task_at(task_id, files_config, [])

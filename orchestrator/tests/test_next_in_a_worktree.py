@@ -15,14 +15,15 @@ import read_api
 import run_state
 import settings
 from tests.cli_edge import run_relay
-from tests.git_fixtures import build_in
+from tests.git_fixtures import build_in, give_a_checkout
 from tests.hostile_yaml import BAD_VALUE_NAMES, BAD_VALUES, SECURITYS_MERGE_KEYS
+from tests.report_fixtures import findings_for
 from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 import project_profile
 
 CLI = settings._CLI_CMD
 TO_BUILDER = [("ready-for-architect", "Body.\n"), ("ready-for-builder", "Body.\n")]
-REPO_PROFILE = 'schema_version: 1\ncommands:\n  test: "true"\n'
+REPO_PROFILE = 'schema_version: 1\ncommands:\n  test: "echo 1 passed in 0.1s"\n'
 WALK = TO_BUILDER + [("ready-for-review", "Body.\n"), ("approved", "Body.\n"),
                      ("pass", "Body.\n"), ("secure", "Body.\n")]
 
@@ -34,7 +35,7 @@ def finish(task_id: str, config: dict, verdict: str, report: str, deploy: str = 
     extra = f"deploy: {deploy}\n" if verdict == "ready-for-builder" else ""
     (settings.TASKS_DIR / task_id / latest["artifact"]).write_text(
         f"---\ntask_id: {task_id}\nphase: {latest['phase']}\nstep: {latest['step']}\n"
-        f"verdict: {verdict}\n{extra}---\n\n{report}")
+        f"verdict: {verdict}\n{extra}---\n\n{report}{findings_for(verdict)}")
 
 
 def start(task_id: str, config: dict, worktree: Path | None = None) -> None:
@@ -166,6 +167,7 @@ def test_a_base_profile_relay_does_not_read_flags_the_test_command_and_never_end
 
 def test_sending_back_from_ops_names_it_as_a_sentence_does(config, capsys):
     start("to-ops", config)
+    give_a_checkout("to-ops", config)
     walk("to-ops", config, WALK, deploy="yes")
     assert where("to-ops", config) == ("in_progress", "ops")
     finish("to-ops", config, "not-ready", "The smoke test has no command.\n")
@@ -175,6 +177,7 @@ def test_sending_back_from_ops_names_it_as_a_sentence_does(config, capsys):
 
 def test_a_task_walks_to_done_through_every_phase(config):
     start("walked", config)
+    give_a_checkout("walked", config)
     walk("walked", config, WALK)
     assert where("walked", config) == ("completed", "done")
     history = read_api.status_payload("walked", config)["history"]

@@ -138,7 +138,7 @@ class TestNothingThrows:
     def test_odd_text_reads_without_raising(self, text):
         report = read_report(text)
         assert set(report) == {"summary_line", "summary_in_doubt", "rated", "rated_sections",
-                               "findings", "unreadable_rows", "findings_complete", "says_none",
+                               "findings", "unreadable_rows", "findings_complete", "says_none", "not_stated",
                                "capped_declared", "blocks", "sections"}
 
     def test_five_thousand_rows_are_all_kept(self):

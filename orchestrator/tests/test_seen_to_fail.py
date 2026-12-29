@@ -126,7 +126,7 @@ class TestSeenToFailRuns:
     def test_no_report_gives_could_not_check_and_runs_nothing(self, cases_repo, tmp_path, monkeypatch):
         folders = tmp_path / "folders.txt"
         monkeypatch.setenv("RUNNER_CWD_LOG", str(folders))
-        write_profile(cases_repo, "python3 runner.py")
+        write_profile(cases_repo, "python3 runner.py && echo 1 passed in 0.1s")
         commit_all(cases_repo, "no report named")
         feature_branch(cases_repo)
         run = evidence.run_tests(cases_repo, tmp_path / "log.txt", base_commit=commit_of(cases_repo))

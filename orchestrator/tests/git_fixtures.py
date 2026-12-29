@@ -16,6 +16,10 @@ import scratch_checkout
 import settings
 
 
+# A test command that passes and prints a count Relay knows.
+PASSES = "echo 1 passed in 0.1s"
+
+
 def git(repo: Path, *args: str) -> str:
     done = subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
                           cwd=repo, capture_output=True, text=True, check=True)
@@ -48,14 +52,27 @@ def build_in(task_id: str, config: dict, checkout: Path, base: str = "main",
     registry = settings.REGISTRY_PATH
     assert registry.parent == settings.TASKS_DIR.parent, "the registry must be the test's own"
     repo = Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
-    registry.write_text(f"repos:\n  the-repo: {repo}\n")
+    known = registry.read_text() if registry.exists() else "repos:\n"
+    registry.write_text(known + ("" if f"  {repo.name}: {repo}\n" in known else f"  {repo.name}: {repo}\n"))
     trusted = base_trust.resolve(repo, base)
     commit = base_trust.confirm_at_start(repo, trusted)
     state = run_state.load_run_state(task_id, config)
-    state.update(repo="the-repo", worktree_path=str(checkout), base=trusted.name, branch=branch)
+    state.update(repo=repo.name, worktree_path=str(checkout), base=trusted.name, branch=branch)
     with run_state.ledger_writes(task_id, config):
         run_state.save_run_state(task_id, state, config)
         base_trust.record(task_id, state, trusted, commit, "start", None, config)
+
+
+def give_a_checkout(task_id: str, config: dict) -> Path:
+    """Point a started task at a small repo of the test's own whose tests
+    pass, so that its steps leave the proof a close needs."""
+    path = settings.TASKS_DIR.parent / f"project-{task_id}"
+    path.mkdir()
+    git(path, "init", "-q", "-b", "main")
+    write_profile(path, PASSES)
+    commit_all(path, "start")
+    build_in(task_id, config, path)
+    return path
 
 
 @pytest.fixture
@@ -65,7 +82,7 @@ def repo(tmp_path) -> Path:
     path.mkdir()
     git(path, "init", "-q", "-b", "main")
     (path / ".gitignore").write_text("reports/\n")
-    write_profile(path, "echo all good")
+    write_profile(path, PASSES)
     commit_all(path, "start")
     return path
 

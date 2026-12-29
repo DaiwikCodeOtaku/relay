@@ -154,7 +154,7 @@ def test_profile_doc_says_where_the_defaults_live():
 
 
 def test_a_base_profile_pattern_applies_and_a_branch_one_does_not(repo):
-    write_profile(repo, "echo all good", 'risk_paths:\n  auth: ["gatekeeper_*"]\n')
+    write_profile(repo, "echo 1 passed in 0.1s", 'risk_paths:\n  auth: ["gatekeeper_*"]\n')
     commit_all(repo, "the base adds a pattern")
     on_a_branch(repo)
     add(repo, "gatekeeper_x.py")
@@ -164,7 +164,7 @@ def test_a_base_profile_pattern_applies_and_a_branch_one_does_not(repo):
 
 def test_a_pattern_the_branch_adds_to_its_own_profile_does_not_apply(repo):
     on_a_branch(repo)
-    write_profile(repo, "echo all good", 'risk_paths:\n  payments: ["ledger_*"]\n')
+    write_profile(repo, "echo 1 passed in 0.1s", 'risk_paths:\n  payments: ["ledger_*"]\n')
     add(repo, "ledger_book.py")
     commit_all(repo)
     found = categories(risk_hint.work_out(repo, commit_of(repo)))
@@ -174,7 +174,7 @@ def test_a_pattern_the_branch_adds_to_its_own_profile_does_not_apply(repo):
 
 
 def test_a_profile_cannot_remove_a_default(repo):
-    write_profile(repo, "echo all good", "risk_paths:\n  auth: []\n")
+    write_profile(repo, "echo 1 passed in 0.1s", "risk_paths:\n  auth: []\n")
     commit_all(repo, "the base tries to empty auth")
     on_a_branch(repo)
     add(repo, "login.py")
@@ -194,7 +194,7 @@ def test_a_profile_cannot_remove_a_default(repo):
     "risk_paths:\n  auth: [" + ", ".join(f'"p{n}"' for n in range(51)) + "]\n",
 ])
 def test_a_base_profile_with_unusable_risk_paths_adds_nothing_and_says_so(repo, risk_paths):
-    write_profile(repo, "echo all good", risk_paths)
+    write_profile(repo, "echo 1 passed in 0.1s", risk_paths)
     commit_all(repo, "the base's risk_paths are wrong")
     on_a_branch(repo)
     add(repo, "login.py")

@@ -30,6 +30,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -510,6 +511,7 @@ def install(source: Path, relay_home: Path, home: Path, out=print, clock=utc_now
         left_alone = layout.install_role_files(
             home, folder, layout.version_dir(relay_home, outgoing) if outgoing else None)
         out(f"Relay {version_id} ({describe_commit(commit, clean)}) is now live.")
+        _say_what_still_runs(relay_home, version_id, out)
         remove_old_versions(relay_home, version_id, out, clock)
         report_role_files_left_alone(home, left_alone, outgoing, out)
         if not layout.ledger_path(relay_home).exists():
@@ -517,6 +519,19 @@ def install(source: Path, relay_home: Path, home: Path, out=print, clock=utc_now
                 "`relay init <path>` sets up a project of yours.")
     out(NEW_SESSION_NOTE)
     return 0
+
+
+def _say_what_still_runs(relay_home: Path, version_id: str, out) -> None:
+    """A command or dashboard started before the switch goes on under its
+    own version's rules until it ends."""
+    older = [process for process in running.alive_processes(relay_home)
+             if process.version != version_id and process.pid != os.getpid()]
+    if not older:
+        return
+    out("Still running on another version, under that version's rules for closing a task, until they end:")
+    for process in older:
+        out(f"  {process.describe()}")
+    out("  Close an old dashboard and start it again to use this version.")
 
 
 def describe_commit(commit: str | None, clean: bool | None) -> str:
@@ -681,6 +696,92 @@ def roll_back(relay_home: Path, home: Path, target: str | None, out=print) -> in
         return 1
 
 
+# Asks a version's own code whether a closed task stays closed: a task made
+# up in a home of its own is aborted, then `override done` is tried on it.
+# It has none of this version's protection (the ledger's trigger), which
+# would make any version look safe. A version that cannot be asked, or that
+# answers anything but "abandoned", does not protect it.
+REOPEN_PROBE = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import settings
+config = settings.load_config()
+config["persistence_backend"] = sys.argv[2]
+import commands, db, run_state
+settings.TASKS_DIR.joinpath("probe").mkdir(parents=True)
+settings.TASKS_DIR.joinpath("probe", "brief.md").write_text("# Task Brief: probe\\n")
+if sys.argv[2] == "sqlite":
+    if hasattr(settings, "configure_ledger"):
+        settings.configure_ledger()
+    else:
+        db.configure(settings.VALID_PHASES, settings.VALID_VERDICTS, settings.VALID_STATUSES)
+    db.init_database(settings._db_path()).close()
+state = run_state.init_run_state("probe")
+getattr(run_state, "create_run", run_state.save_run_state)("probe", state, config)
+state = run_state.load_run_state("probe", config)
+state["status"] = "abandoned"
+run_state.save_run_state("probe", state, config)
+assert run_state.load_run_state("probe", config)["status"] == "abandoned"
+try:
+    commands.cmd_override("probe", "done", config, note="probe")
+except BaseException:
+    pass
+print("\\n" + run_state.load_run_state("probe", config)["status"])
+"""
+
+
+def keeps_closed_tasks_closed(folder: Path, backend: str) -> bool:
+    """Whether the version in `folder` leaves an aborted task aborted, on
+    this storage type. Asked in a throwaway home."""
+    with tempfile.TemporaryDirectory(prefix="relay-probe-") as home:
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("RELAY_")}
+        environment.update(RELAY_HOME=home, PYTHONDONTWRITEBYTECODE="1", RELAY_ACTOR="Relay's rollback check")
+        try:
+            done = subprocess.run([str(venv_python(folder)), "-I", "-c", REOPEN_PROBE, str(folder / "orchestrator"),
+                                   backend], cwd=home, env=environment, capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return done.returncode == 0 and (done.stdout.strip().splitlines() or [""])[-1] == "abandoned"
+
+
+UNVERIFIED_KEY_LINE = re.compile(r"^closed_unverified:", re.MULTILINE)
+
+
+def tasks_closed_unverified(relay_home: Path) -> list[str]:
+    """Every task the owner closed without proof, on either storage type."""
+    found = set()
+    ledger = layout.ledger_path(relay_home)
+    if ledger.exists():
+        conn = read_only_ledger.open_read_only(ledger)
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='events'").fetchone():
+                found = {row[0] for row in conn.execute(
+                    "SELECT DISTINCT e.task_id FROM events e JOIN tasks t USING(task_id) WHERE t.status='abandoned' "
+                    "AND e.event_type='release_decided' AND json_extract(CASE WHEN json_valid(e.payload) "
+                    "THEN e.payload END,'$.decision')='closed_unverified'")}
+        finally:
+            conn.close()
+    for state in sorted((Path(relay_home) / "tasks").glob("*/run.yaml")):
+        if UNVERIFIED_KEY_LINE.search(state.read_text(encoding="utf-8", errors="replace")):
+            found.add(state.parent.name)
+    return sorted(found)
+
+
+def reopening_refusal(relay_home: Path, target: str, folder: Path) -> str | None:
+    """Why `target` would undo a close the owner made without proof, or
+    None. Asked only where there is such a task."""
+    try:
+        closed = tasks_closed_unverified(relay_home)
+    except (OSError, sqlite3.Error) as problem:
+        return f"Relay could not look for tasks closed without proof ({problem}). Nothing was changed."
+    if not closed or all(keeps_closed_tasks_closed(folder, backend) for backend in ("sqlite", "files")):
+        return None
+    return (f"{target} can reopen a closed task, and these were closed without proof: {', '.join(closed)}. "
+            f"It could then show one as completed. Nothing was changed. 0.3.0 and later keep them closed.")
+
+
 def _roll_back_locked(relay_home: Path, home: Path, target: str | None, out) -> int:
     live = layout.live_version(relay_home)
     target, refusal = choose_target(live, layout.kept_versions(relay_home), target)
@@ -689,6 +790,7 @@ def _roll_back_locked(relay_home: Path, home: Path, target: str | None, out) -> 
         return 1
     target_folder = layout.version_dir(relay_home, target)
     refusal = ledger_refusal(relay_home, target, layout.read_manifest(target_folder))
+    refusal = refusal or reopening_refusal(relay_home, target, target_folder)
     if refusal:
         out(refusal)
         return 1

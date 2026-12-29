@@ -40,10 +40,12 @@ import markdown_blocks
 import providers
 import read_api
 import registry
+import release_record
 import report_reader
 import risk_hint
 import run_state
 import running
+import session_seen
 import settings
 import worktrees_view
 from printable import printable
@@ -60,6 +62,8 @@ STOPPED = "stopped"          # the role ended, or its checkout is gone, and no r
 QUIET = "quiet"              # handed out over two hours ago and nothing since
 DONE = "done"
 ABANDONED = "abandoned"
+NOT_VERIFIED = "not_verified"  # the owner closed it without proof
+UNKNOWN_CLOSE = "done_unknown"  # closed with no proof on record
 
 MOST_ACTIVITY = 300
 MOST_PATCH_BYTES = 200_000
@@ -137,10 +141,12 @@ def _state(row: dict, live: dict, ended: dict, checkout_gone: bool) -> tuple[str
     """(state, problem). `problem` says in words why the task is not moving
     and the command that helps; None when nothing is wrong."""
     task_id, gate = row["task_id"], row["gate_state"]
+    if row["status"] == release_record.CLOSED_UNVERIFIED:
+        return NOT_VERIFIED, None
     if row["status"] == "abandoned":
         return ABANDONED, None
     if gate == GATE_CLOSED or row["status"] == "completed":
-        return DONE, None
+        return (DONE if row.get("verified") else UNKNOWN_CLOSE), None
     gone = {"text": "Its checkout folder is gone, so no role can work on it.",
             "fix": f"relay resume {task_id}", "why": "resume prints how to put the checkout back; "
             "abort ends the task"} if checkout_gone else None
@@ -180,7 +186,7 @@ def _row(task: dict, live: dict, ended: dict, checkouts: dict, config: dict | No
     process = live.get(task_id)
     hung, _ = live_stream.hung_info(task_id, process, config) if state == RUNNING else (False, None)
     return {"id": task_id, "title": brief_of(task_id)["title"], "project": task["repo"], "state": state,
-            "line": board_view.row_line(task, datetime.now()) if state in (NEEDS_YOU, DONE, ABANDONED) else None,
+            "line": board_view.row_line(task, datetime.now()) if state in (NEEDS_YOU, DONE, UNKNOWN_CLOSE, NOT_VERIFIED, ABANDONED) else None,
             "phase": latest.get("phase") or task["current_phase"], "step": latest.get("step"),
             "verdict": latest.get("verdict"), "started": latest.get("started"),
             "running_since": process.started_at if process else None,
@@ -336,7 +342,18 @@ def task(task_id: str, config: dict) -> dict:
             "rulings": [{key: ruling[key] for key in ("step", "decision", "reason", "report", "timestamp")}
                         for ruling in status["arbiter_rulings"]],
             "findings": _findings_over_time(steps), "readiness": _readiness(status, steps, head, gone),
-            "timeline": timeline(task_id)}
+            "timeline": timeline(task_id), "close": _close(status["close"])}
+
+
+def _close(close: dict | None) -> dict | None:
+    """How a closed task was closed, in lines for the page."""
+    if close is None:
+        return None
+    return {"words": printable(close["words"], 200), "verified": close["verified"],
+            "reason": printable(close["reason"], 1000) if close["reason"] else None,
+            "missing": [printable(line, 400) for line in close["missing"]],
+            "moved_past": [printable(f"{found.get('phase')}, {found.get('severity')}: {found.get('text')}", 400)
+                           for found in close["moved_past"] if isinstance(found, dict)]}
 
 
 def _step(step: dict, reports, run: dict | None, commit: str | None,
@@ -429,6 +446,8 @@ def _readiness(status: dict, steps: list[dict], head: str | None, checkout_gone:
     runs = status["test_runs"]
     if not runs:
         tests = line("Tests", "unknown", "Relay has not run this task's tests")
+    elif runs[-1]["outcome"] == evidence.OUTCOME_NOT_COUNTED:
+        tests = line("Tests", "unknown", f"no count: {printable(runs[-1]['reason'] or 'no reason recorded', 200)}")
     elif runs[-1]["outcome"] == "not_run":
         tests = line("Tests", "unknown", f"not run: {printable(runs[-1]['reason'] or 'no reason recorded', 200)}")
     else:
@@ -469,7 +488,8 @@ def _readiness(status: dict, steps: list[dict], head: str | None, checkout_gone:
 _CHOICE_LABELS = {"approve": "Approve", "approve-commit": "Approve this commit", "accept-close": "Accept and close", "accept-and-log": "Accept and log findings",
                   "deploy-done": "I deployed it. Close the task", "send-back": "Send back", "start-again": "Start again",
                   "ask-arbiter-again": "Ask the Arbiter again", "move-to": "Move to a phase", "abort": "Abort the task",
-                  "note": "Add a note"}
+                  "note": "Add a note", "accept-tests": "Accept the changed tests", "ask-again": "Ask the role again",
+                  "close-unverified": "Close without proof"}
 
 
 def _choice_words(choice: gate_card.Choice, said: dict) -> str:
@@ -507,11 +527,13 @@ def _gate(status: dict, reports) -> dict | None:
             "warning": _with_choices_named(view["relay_warning"], said), "capped": view["capped"], "findings": view["findings"],
             "report": latest.get("artifact"), "seen": gate_card.seen_digest(status),
             "next_phase": status["gate"]["next_phase"],
+            "evidence": [printable(line, 600) for line in gate_card.proof_lines(status["gate"])],
             "choices": [{"name": choice.name, "label": said.get(choice.name) or _CHOICE_LABELS.get(choice.name, choice.name),
                          "words": _choice_words(choice, said), "phases": list(choice.targets) if choice.name == "move-to" else [],
                          "recommended": choice.name == recommended,
-                         "closes": choice.action == gate_card.ABORT or choice.targets == ("done",),
-                         "needs_note": choice.action == gate_card.NOTE} for choice in offered]}
+                         "closes": (choice.action in (gate_card.ABORT, gate_card.CLOSE_UNVERIFIED)
+                                    or choice.targets == ("done",)),
+                         "needs_note": choice.action in (gate_card.NOTE, gate_card.CLOSE_UNVERIFIED)} for choice in offered]}
 
 
 # ---------------------------------------------------------------------------
@@ -581,9 +603,24 @@ def _event_words(event_type: str, phase, step, verdict, payload: dict) -> tuple[
         return "relay", "Base branch confirmed", None
     if event_type == db.EVENT_PARALLEL_GATE:
         return "relay", f"Security beside the review: {printable(payload.get('what') or 'recorded', 60)}", None
+    if event_type == db.EVENT_RELEASE_DECIDED:
+        return _release_words(payload)
+    if event_type == db.EVENT_HIGH_ACCEPTED:
+        return "decision", f"A high finding from {role} accepted, {session_seen.in_words(payload.get('session'))}", None
     if event_type == db.EVENT_WORKTREE_FINALIZED:
         return "relay", "Merge recorded", None
     return "relay", printable(event_type.replace("_", " ").capitalize(), 80), None
+
+
+def _release_words(payload: dict) -> tuple[str, str, str | None]:
+    commit = printable(str(payload.get("commit") or "?"), 60)[:7]
+    if payload.get("decision") == db.RELEASE_UNVERIFIED:
+        reason = payload.get("reason")
+        return ("decision", f"Closed, not verified, {session_seen.in_words(payload.get('session'))}",
+                printable(reason, 600) if isinstance(reason, str) else None)
+    if payload.get("decision") == db.RELEASE_OPS:
+        return "relay", f"Verified on commit {commit}, so Ops may start", None
+    return "relay", f"Verified on commit {commit}, so the task may close", None
 
 
 def _events(where: str, values: tuple, most: int) -> list[dict]:

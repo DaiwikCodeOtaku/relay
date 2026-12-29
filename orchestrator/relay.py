@@ -43,7 +43,7 @@ from commands import (
 from settings import PIPELINE_ORDER
 from version import VERSION
 
-NOTE_COMMANDS = ("override", "send-back", "note", "decide")
+NOTE_COMMANDS = ("override", "send-back", "note", "decide", "abort")
 
 # Commands with an argument parser of their own.
 OWN_PARSER = {"init": onboarding.run_init, "new": onboarding.run_new, "demo": demo.run_demo,
@@ -132,7 +132,9 @@ Commands:
   send-back <task-id> [--note TEXT]  Return the latest step for fixes (not an approval)
   note     <task-id> --note TEXT     Record a decision or a fact for later agents; moves nothing
   override <task-id> <phase>         Manually set next phase (human override)
-  abort    <task-id>                 Abort a task run
+  override <task-id> done --unverified --note TEXT
+                                      Close a task without proof: it shows as closed, not verified (you only)
+  abort    <task-id> [--note TEXT]   Abort a task run (you only)
   waiting                            List every task waiting on you (phone-sized)
   card     <task-id>                 One task's gate card: the gate in words, named choices
   show     <task-id> <report>        Print a report or the brief whole, by name
@@ -190,6 +192,8 @@ Commands:
                         help="promote: the real task's id (default <name>-build)")
     parser.add_argument("--note", help="override, send-back, note: what the owner decided or wants changed; "
                                        "recorded in the ledger and given to every later agent")
+    parser.add_argument("--unverified", action="store_true",
+                        help="override <task> done: close it without proof; needs --note, and only the owner can")
     parser.add_argument("--note-file", metavar="FILE", help="the same, read from a file (for a longer note)")
     parser.add_argument("--json", action="store_true", dest="as_json",
                         help="status, list, gate-check, profile: print JSON (see docs/json-api.md)")
@@ -211,7 +215,9 @@ Commands:
         except OSError as problem:
             parser.error(f"--note-file could not be read: {problem}")
     if args.note is not None and args.command not in NOTE_COMMANDS:
-        parser.error("--note and --note-file are for override, send-back, note and decide")
+        parser.error("--note and --note-file are for override, send-back, note, decide and abort")
+    if args.unverified and args.command != "override":
+        parser.error("--unverified is for override <task-id> done")
     if (args.step is not None or args.gate_kind or args.to_phase or args.seen) and args.command != "decide":
         parser.error("--step, --gate, --to and --seen are for decide")
     if args.command == "decide" and (args.step is None or not args.gate_kind or not args.phase):
@@ -263,6 +269,7 @@ Commands:
         if not args.task_id:
             parser.error("'register' requires a repo path")
         exit_on_failure(cmd_register(args.task_id, alias=args.alias))
+        onboarding.draft_profile(Path(args.task_id).expanduser().resolve())
         return
 
     if args.command == "recover":
@@ -347,11 +354,12 @@ def run_task_command(args, config: dict, parser) -> int:
     elif args.command == "override":
         if not args.phase:
             parser.error("'override' requires a phase argument")
-        exit_code = cmd_override(args.task_id, args.phase, config, args.auto, note=args.note)
+        exit_code = cmd_override(args.task_id, args.phase, config, args.auto, note=args.note,
+                                 unverified=args.unverified)
     elif args.command == "note":
         exit_code = cmd_note(args.task_id, config, args.note)
     elif args.command == "abort":
-        exit_code = cmd_abort(args.task_id, config)
+        exit_code = cmd_abort(args.task_id, config, args.note)
     elif args.command == "card":
         cmd_card(args.task_id, config)
     elif args.command == "show":

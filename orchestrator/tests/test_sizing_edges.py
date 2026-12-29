@@ -18,7 +18,8 @@ import routing
 import settings
 import sizing
 from tests.cli_edge import run_relay
-from tests.git_fixtures import commit_all, commit_of, git, repo, write_profile  # noqa: F401  (a fixture)
+from tests.git_fixtures import PASSES, commit_all, commit_of, git, repo, write_profile  # noqa: F401  (a fixture)
+from tests.report_fixtures import findings_for
 from tests.sizing_fixtures import (  # noqa: F401  (launched and worktree are fixtures)
     KEEP, at_the_reviewer, built, changes, gate_of, launched, next_, phase_now, report,
     start, worktree)
@@ -69,10 +70,10 @@ def test_names_with_a_newline_a_tab_or_a_bidi_override_reach_no_line_raw(repo):
 def test_a_branch_that_drops_the_base_risk_paths_still_gets_them(repo):
     """Catches reading `risk_paths` from the branch: a branch that deletes
     the base's addition from its own profile must not escape it."""
-    write_profile(repo, "true", "risk_paths:\n  auth:\n    - 'gatekeeper_*'\n")
+    write_profile(repo, PASSES, "risk_paths:\n  auth:\n    - 'gatekeeper_*'\n")
     commit_all(repo, "the base adds a pattern")
     git(repo, "switch", "-q", "-c", "task")
-    write_profile(repo, "true")
+    write_profile(repo, PASSES)
     (repo / "gatekeeper_x.py").write_text("x\n")
     commit_all(repo)
     assert "gatekeeper_x.py" in categories(risk_hint.work_out(repo, commit_of(repo)))["auth"]
@@ -87,7 +88,7 @@ def test_risk_paths_the_base_added_after_the_fork_apply(repo):
     (repo / "src" / "gatekeeper_rules.py").write_text("x\n")
     commit_all(repo, "the task's work")
     git(repo, "switch", "-q", "main")
-    write_profile(repo, "true", "risk_paths:\n  auth:\n    - 'gatekeeper_*'\n")
+    write_profile(repo, PASSES, "risk_paths:\n  auth:\n    - 'gatekeeper_*'\n")
     commit_all(repo, "the base adds a pattern after the fork")
     git(repo, "switch", "-q", "task")
     hint = risk_hint.work_out(repo, commit_of(repo))
@@ -124,7 +125,7 @@ def test_a_raise_written_only_in_the_body_is_not_read(config, worktree, launched
     latest = read_api.status_payload("prose", config)["latest_step"]
     (settings.TASKS_DIR / "prose" / latest["artifact"]).write_text(
         "---\ntask_id: prose\nphase: reviewer\nstep: 2\nverdict: approved\n---\n\n"
-        "sizing: raise\nrisky: yes\nsizing_reason: in the body\n")
+        "sizing: raise\nrisky: yes\nsizing_reason: in the body\n" + findings_for("approved"))
     next_("prose", config)
     assert changes("prose") == []
     assert gate_of("prose", config)["kind"] == routing.GATE_RISK_UNANSWERED

@@ -102,11 +102,19 @@ def _write_projection(conn: sqlite3.Connection, task_id: str) -> None:
               "underlying issue is fixed.")
 
 
-def save_run_state(task_id: str, state: dict, config: dict | None = None):
+def _refuse_without_a_record(task_id: str, move: str) -> None:
+    """The files backend keeps no record of tests or reviews, so nothing
+    there can be proven (door.FILES_BACKEND)."""
+    raise db.NotProven(f"{task_id} cannot {move}: it is on the files backend, which keeps no record of tests or "
+                       "reviews.")
+
+
+def save_run_state(task_id: str, state: dict, config: dict | None = None, proof: "db.Proof | None" = None):
     """Save the task's own fields: status, phase, next step, deploy intent,
     repo, checkout and the time. Under sqlite this never reads `history` or
     `retries` from the dict: steps, verdicts and automatic rounds are
-    recorded by their own calls, when they happen."""
+    recorded by their own calls, when they happen. Closing the task as
+    completed needs `proof` (door.py), which the files backend cannot have."""
     if config is not None and _sqlite_enabled(config):
         with ledger_writes(task_id, config):
             db.update_task(get_db_connection(), task_id, status=state.get("status"),
@@ -114,9 +122,11 @@ def save_run_state(task_id: str, state: dict, config: dict | None = None):
                            next_step=state.get("next_step"), updated=state.get("updated"),
                            deploy_intent=state.get("deploy_intent"), repo=state.get("repo"),
                            worktree_path=state.get("worktree_path"), branch=state.get("branch"),
-                           base=state.get("base"))
+                           base=state.get("base"), proof=proof)
         return
     p = run_state_path(task_id)
+    if state.get("status") == "completed" and (load_run_state(task_id) or {}).get("status") != "completed":
+        _refuse_without_a_record(task_id, "close as completed")
     p.parent.mkdir(parents=True, exist_ok=True)
     # Atomic write: write to temp file, then rename (POSIX atomic)
     tmp = p.with_suffix(".yaml.tmp")
@@ -143,10 +153,13 @@ def create_run(task_id: str, state: dict, config: dict | None = None) -> None:
 
 
 def dispatch_step(task_id: str, state: dict, phase: str, step: int, artifact_filename: str,
-                  config: dict | None = None) -> None:
+                  config: dict | None = None, proof: "db.Proof | None" = None) -> None:
     """A step starts: `phase` becomes the task's phase, the step goes into
     the history, and under sqlite the ledger records it with the report
-    file its agent was told to write. The caller saves the task after."""
+    file its agent was told to write. The caller saves the task after. A
+    step of Ops needs `proof`, as save_run_state says of a close."""
+    if phase == "ops" and (config is None or not _sqlite_enabled(config)):
+        _refuse_without_a_record(task_id, "go into Ops")
     state["current_phase"] = phase
     state["next_step"] = step + 1
     record_phase(state, phase, step)
@@ -154,7 +167,7 @@ def dispatch_step(task_id: str, state: dict, phase: str, step: int, artifact_fil
         db.record_dispatch(get_db_connection(), task_id, phase=phase, step=step,
                            artifact_filename=artifact_filename,
                            created_at=state["history"][-1]["timestamp"],
-                           task_dir=settings.TASKS_DIR / task_id)
+                           task_dir=settings.TASKS_DIR / task_id, proof=proof)
 
 
 def record_verdict(task_id: str, state: dict, phase: str, step: int, verdict: str,

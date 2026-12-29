@@ -1,6 +1,7 @@
 """`relay demo` keeps its promises: a real failure is caught, the design
 gate is left alone, and nothing outside its own folder is touched."""
 
+import json
 import os
 import subprocess
 import sys
@@ -27,6 +28,14 @@ def test_the_demo_runs_with_nothing_but_git_and_python(tmp_path):
     assert "Verified" in done.stdout
     assert list(home.iterdir()) == [], "the demo wrote in the home folder"
     assert list(temporary.iterdir()) == [], "the demo left files behind"
+
+
+def test_the_demo_closes_as_verified(tmp_path):
+    made = demo.Workspace(tmp_path.resolve())
+    made.prepare()
+    demo.walk_through(made)
+    closed = [task for task in json.loads(made.relay("list", "--json"))["tasks"] if task["status"] == "completed"]
+    assert closed and all(task["verified"] is True for task in closed)
 
 
 def test_every_scripted_role_says_it_is_a_script(tmp_path):

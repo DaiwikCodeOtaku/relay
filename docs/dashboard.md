@@ -33,7 +33,10 @@ Toggle **View: Inbox** / **View: Workbench** in the top bar at any time to switc
 | Report in | The role has written its report; run the task to go on |
 | Stopped | The role ended with no report, or the task's checkout is gone. The page says which, and how to go on |
 | Quiet | Handed out more than two hours ago, and nothing since |
-| Done, Abandoned | Closed |
+| Done | Closed, with Relay's own passing tests and every review on the final commit |
+| Done, verification unknown | Closed before Relay checked this, or by an older Relay that was still running |
+| Closed, not verified | You closed it without proof. The page shows your reason and what was missing. It counts as closed, never as done |
+| Abandoned | Aborted |
 
 There is no progress bar, no cost and no token count, because Relay does not measure them.
 
@@ -42,6 +45,8 @@ There is no progress bar, no cost and no token count, because Relay does not mea
 Every change on the page runs the same `relay` command you could type, with the same checks, and is recorded the same way. The page never writes to the ledger itself. You can decide at a gate, leave a note, start or stop a role, abort, create a task, and add a project.
 
 - **A decision is for what you saw.** If the step, its report or the commit changed after the page was drawn, Relay refuses the answer and shows you the new state.
+- **Some choices are yours alone.** Aborting, closing without proof, accepting changed tests, and accepting a high. If an agent started the dashboard, it counts as the agent and these are refused.
+- **Run works with no agent installed** when only Relay's own test run is missing.
 - **Approving is not deploying.** Relay never pushes, merges or deploys, from the page or anywhere else.
 - **Who decided is not verified.** The record says a decision came from the dashboard. Relay cannot tell who clicked. See [security.md](security.md).
 

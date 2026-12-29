@@ -226,6 +226,30 @@ To change one, add the new decision and say which one it replaces.
 - **`relay new --start` makes the branch and the worktree.** Relay never
   removes one, since it may hold the only copy of someone's work.
 
+## Proof before a close (2026-12-29)
+
+- **"Completed" always means the same thing.** Relay's own tests passed on the
+  exact final commit, and every required review judged that commit. No setting
+  turns this off.
+- **One door, checked twice.** Every way to close a task or open Ops goes
+  through `door.py`, and the ledger checks again in the transaction that saves
+  the move. Two checks, because a commit can land between them.
+- **The owner can close without proof, and it never looks like proof.** The
+  ledger holds it as `abandoned` with its own event, because an older Relay
+  leaves an abandoned task alone, and a trigger keeps it closed. People see
+  "closed, not verified".
+- **Only the owner accepts a high**, whichever review raised it. A medium can
+  still be accepted by an agent.
+- **A review counts for the commit it was handed**, not for the one it names or
+  the one it finishes at. The Tester alone may commit, and only tests.
+- **Who is asking is worked out the same way on every system**: variables,
+  parent programs, a terminal. No Touch ID and no desktop prompt, since Relay
+  runs on Linux and over SSH. The record says what was seen, never "the owner".
+- **An old close is not guessed at.** With nothing on record it reads
+  "verification unknown".
+- The Reviewer, Tester and Security prompts say that an empty findings section
+  is not a clean one. Their word ceilings were raised to what they measure.
+
 ## Process
 
 - **Every task is a `work`, `right` or `fast` pass.** Readability blocks on

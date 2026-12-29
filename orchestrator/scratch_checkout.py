@@ -22,6 +22,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+import audit_ledger
 from printable import printable
 
 FOLDER_PREFIX = "relay-scratch-"
@@ -32,7 +33,7 @@ class ScratchCheckoutFailed(Exception):
 
 
 def _git(*args: str, cwd: Path | None = None, stdin: bytes | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=cwd, input=stdin, capture_output=True)
+    return subprocess.run(["git", *args], cwd=cwd, env=audit_ledger.git_environment(), input=stdin, capture_output=True)
 
 
 def _first_line(output: bytes) -> str:

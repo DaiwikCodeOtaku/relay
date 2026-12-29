@@ -14,11 +14,12 @@ const whatRuns = () => (getOverview()?.demo ? "In this demo a script plays the r
 // Tasks
 // ---------------------------------------------------------------------------
 
+const CLOSED = ["done", "done_unknown", "not_verified", "abandoned"];
 const GROUPS = [
   { name: "Needs you", states: ["needs_you"] },
   { name: "Not moving", states: ["stopped", "quiet", "report_in"] },
   { name: "In progress", states: ["running", "handed_out"] },
-  { name: "Closed", states: ["done", "abandoned"], most: 8 },
+  { name: "Closed", states: CLOSED, most: 8 },
 ];
 const filter = { text: "", project: "", state: "", order: "newest", allClosed: false };
 
@@ -36,7 +37,7 @@ function awayLines(tasks) {
   const last = store.get("relay-last-visit");
   if (!last) return null;
   const changed = tasks.filter((task) => String(task.updated) > last);
-  const parts = [["done", "finished"], ["needs_you", "now need you"], ["stopped", "stopped"]]
+  const parts = [["done", "finished"], ["not_verified", "closed, not verified"], ["needs_you", "now need you"], ["stopped", "stopped"]]
     .map(([state, words]) => [changed.filter((task) => task.state === state), words]).filter(([list]) => list.length);
   if (!parts.length) return null;
   return h("p", { class: "away" }, "Since you were last here (", when(last), "): ",
@@ -180,6 +181,7 @@ function decision(task) {
     !gate.question && gate.says && h("p", { class: "claim" }, h("b", null, `${gate.says.who} says: `), ticks(gate.says.words)), gate.question && gate.reason && h("p", { class: "lead" }, ticks(gate.reason)),
     !gate.question && h("p", { class: "lead" }, gate.kind === "retry_limit" ? "Another round without new direction will likely end the same way. A note tells the next role what to do differently." : gate.ask), before && before !== gate.seen && h("p", { class: "note" }, "This is not what you saw last time. The step, its report or the commit has changed since."),
     gate.warning && h("p", { class: "caution" }, gate.warning), gate.capped && h("p", { class: "caution" }, `${gate.capped.label}: ${gate.capped.sentence}`),
+    (gate.evidence || []).length > 0 && h("ul", { class: "gate-evidence" }, gate.evidence.map((line) => h("li", null, line.replace(/^- /, "")))),
     gate.phase === "arbiter" && behind.length > 0 && [h("h3", null, "What it is about"), findingsList(behind)], gateEvidence(gate), reportOf(task, gate.report, `Read the report from ${role(gate.phase)}`)];
   if (readOnly()) return h("section", { class: "decision", "aria-label": "Your decision" }, head, h("p", null, "Decide in a terminal:"), command(`relay card ${task.id}`));
 
@@ -199,7 +201,7 @@ function decision(task) {
     phases.hidden = !choice.phases.length;
     phases.replaceChildren(...choice.phases.map((phase) => h("option", { value: phase }, role(phase))));
     button.disabled = false;
-    button.textContent = choice.needs_note ? "Add the note" : `Record: ${choice.label.replace(/\.$/, "")}`;
+    button.textContent = choice.name === "note" ? "Add the note" : `Record: ${choice.label.replace(/\.$/, "")}`;
     button.classList.toggle("danger", choice.name === "abort");
   };
   const option = (choice) => h("label", { class: "choice" }, h("input", { type: "radio", name: "choice", value: choice.name, onchange: () => pick(choice) }),
@@ -293,7 +295,7 @@ function addNote(task, initialText = "") {
 }
 
 function controls(task) {
-  if (readOnly() || ["done", "abandoned"].includes(task.state)) return null;
+  if (readOnly() || CLOSED.includes(task.state)) return null;
   const can = ["stopped", "quiet", "report_in", "handed_out"].includes(task.state) && !task.checkout_gone;
   return h("div", { class: "buttons" },
     can && h("button", { type: "button", class: `button${task.state === "handed_out" ? "" : " primary"}`, onclick: act(task, "run") }, { report_in: "Go on", handed_out: "Start the role" }[task.state] || "Start the role again"),
@@ -307,8 +309,8 @@ function controls(task) {
 
 function testLine(run) {
   if (!run) return null;
-  const good = run.outcome === "passed", unknown = run.outcome === "not_run";
-  const words = unknown ? ["Relay did not run the tests: ", run.reason || "no reason recorded"]
+  const good = run.outcome === "passed", unknown = ["not_run", "not_counted"].includes(run.outcome);
+  const words = run.outcome === "not_counted" ? ["Relay ran the tests but could not count them: ", run.reason || "no reason recorded"] : unknown ? ["Relay did not run the tests: ", run.reason || "no reason recorded"]
     : ["Relay ran the tests: ", h("b", null, run.outcome.replace("_", " ")), run.tests_run ? `, ${count(run.tests_run, "test")}` : "", " at ", h("code", null, short(run.commit)), run.duration_seconds >= 1 ? `, ${lasted(run.duration_seconds)}` : ""];
   const checks = (run.checks || []).map((check) => h("p", { class: `seen ${check.outcome === "passed" ? "ok" : "bad"}` }, icon(check.outcome === "passed" ? "done" : "bad"),
     h("span", null, "Relay ran the project's check ", h("code", null, check.name), ": ", h("b", null, check.outcome.replace("_", " ")))));
@@ -359,7 +361,7 @@ function appendReviewComment(task, filePath, lineNo, text) {
 function renderPatch(task, filePath, patchText) {
   const lines = patchText.split("\n");
   const start = lines.findIndex((line) => line.startsWith("@@"));
-  const canComment = !readOnly() && !["done", "abandoned"].includes(task.state);
+  const canComment = !readOnly() && !CLOSED.includes(task.state);
   const composerSlot = h("div", { class: "inline-comment-slot" });
   const openComposer = (lineNo) => {
     const input = h("input", {
@@ -454,7 +456,7 @@ function workbenchRail(activeTaskId) {
     const sections = [
       ["Needs you", matched.filter((item) => item.state === "needs_you")],
       ["Active", matched.filter((item) => ["running", "handed_out", "stopped", "quiet", "report_in"].includes(item.state))],
-      ["Closed", matched.filter((item) => ["done", "abandoned"].includes(item.state)).slice(0, 8)],
+      ["Closed", matched.filter((item) => CLOSED.includes(item.state)).slice(0, 8)],
     ].filter(([, items]) => items.length > 0);
     if (!sections.length) {
       listSlot.replaceChildren(h("p", { class: "quiet" }, "No matching tasks."));
@@ -632,7 +634,7 @@ export function projects(overview) {
   return h("div", { class: "page" }, h("h1", null, "Projects"),
     overview.projects.length > 0 && h("div", { class: "scroll", tabindex: 0 }, h("table", { class: "wide projects" }, h("thead", null, h("tr", null, ["Project", "Needs you", "Open", "Closed", ""].map((name) => h("th", { scope: "col" }, name)))),
       h("tbody", null, overview.projects.map((project) => h("tr", null, h("td", null, h("b", null, project.alias), h("span", { class: "detail" }, project.registered ? project.path : "Not registered any more", project.exists === false && " (the folder is gone)")),
-        h("td", { "data-name": "Needs you" }, String(number(project.alias, ["needs_you"]))), h("td", { "data-name": "Open" }, String(number(project.alias, ["running", "handed_out", "stopped", "quiet", "report_in"]))), h("td", { "data-name": "Closed" }, String(number(project.alias, ["done", "abandoned"]))),
+        h("td", { "data-name": "Needs you" }, String(number(project.alias, ["needs_you"]))), h("td", { "data-name": "Open" }, String(number(project.alias, ["running", "handed_out", "stopped", "quiet", "report_in"]))), h("td", { "data-name": "Closed" }, String(number(project.alias, CLOSED))),
         h("td", null, h("button", { type: "button", class: "link", onclick: () => { filter.project = project.alias; location.hash = "#/"; } }, "Tasks"), !readOnly() && project.registered && [" \u00a0 ", h("a", { href: `#/new/${encodeURIComponent(project.alias)}` }, "New task")])))))),
     !readOnly() && h("details", { class: "adding", open: adding || !overview.projects.length, ontoggle: (event) => { adding = event.target.open; } }, h("summary", null, "Add a project"), add()));
 }
@@ -681,7 +683,7 @@ export function worktrees(data) {
             h("td", null, h("code", null, wt.branch), wt.head && h("span", { class: "detail" }, wt.head), wt.is_main && h("span", { class: "detail" }, "main checkout")),
             h("td", { "data-name": "Folder" }, h("code", null, wt.path)),
             h("td", { "data-name": "Status" }, !wt.exists ? "missing folder" : wt.bare ? "bare" : wt.dirty === null ? "status unavailable" : wt.dirty === 0 ? "clean" : `${count(wt.dirty, "change")} uncommitted`),
-            h("td", { "data-name": "Task" }, wt.task ? [h("a", { href: `#/task/${encodeURIComponent(wt.task.id)}` }, wt.task.id), h("span", { class: "detail" }, wt.task.status)] : "ad-hoc"),
+            h("td", { "data-name": "Task" }, wt.task ? [h("a", { href: `#/task/${encodeURIComponent(wt.task.id)}` }, wt.task.id), h("span", { class: "detail" }, wt.task.status_words || wt.task.status)] : "ad-hoc"),
             h("td", { "data-name": "Cleanup" }, wt.cleanup ? command(wt.cleanup) : h("span", { class: "quiet" }, wt.is_main ? "keep" : wt.dirty === null ? "unavailable" : wt.dirty > 0 ? "dirty" : "in use"))))))))),
     ext.enabled && h("section", { class: "group" },
       h("h2", null, "External Claude sessions", h("span", null, String((ext.sessions || []).length))),

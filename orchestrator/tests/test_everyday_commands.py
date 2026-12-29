@@ -69,7 +69,7 @@ class TestInit:
 
     @pytest.mark.parametrize("files, command", [
         ({"package.json": '{"scripts": {"test": "vitest run"}}'}, "npm test"),
-        ({"Cargo.toml": ""}, "cargo test"), ({"go.mod": ""}, "go test ./..."), ({"README.md": ""}, None)])
+        ({"Cargo.toml": ""}, "cargo test"), ({"go.mod": ""}, "go test -v ./..."), ({"README.md": ""}, None)])
     def test_the_test_command_is_a_guess_from_the_files_or_nothing(self, tmp_path, files, command):
         for name, text in files.items():
             (tmp_path / name).write_text(text)

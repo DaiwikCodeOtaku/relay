@@ -33,7 +33,7 @@ from printable import QUOTED_LIMIT, printable
 from read_api import GATE_TIME_LIMIT, GATE_WAITING_ON_OWNER, TaskNotFound
 from routing import (
     GATE_ARBITER_ESCALATION, GATE_ARBITER_UNREADABLE, GATE_DEPLOY_APPROVAL, GATE_DEPLOY_FLAG_MISSING,
-    GATE_APPROVAL_OUTDATED, GATE_RETRY_LIMIT, send_back_target,
+    GATE_APPROVAL_OUTDATED, GATE_NOT_VERIFIED, GATE_REPORT_UNCLEAR, GATE_RETRY_LIMIT, send_back_target,
 )
 from run_state import _is_agent_artifact, load_run_state
 from settings import ARBITER, PIPELINE_ORDER, _CLI_CMD
@@ -71,6 +71,11 @@ ASK_ARBITER_AGAIN_WORDS = "Run the Arbiter again from the start. Recorded as an 
 ARBITER_OPTION_WORDS = "The Arbiter's option: {says} {runs}"
 ARBITER_OPTION_RUNS = {"send-back": "Runs send-back to Builder.", "abort": "Aborts the task.",
                        "note": "Adds your note.", "move-to": "Moves to {phase} by override."}
+ASK_AGAIN_WORDS = "Ask {role} again for this step. Recorded as an override."
+CLOSE_UNVERIFIED_WORDS = ("Close the task without proof. It shows as closed, not verified, and cannot be reopened. "
+                          "Only you can do this, and it needs a note saying why.")
+ACCEPT_TESTS_WORDS = ("Accept Relay's passing run of the changed tests on commit {commit}, and go on. Only you can "
+                      "do this. It counts for this run only.")
 RECOMMENDED_MARK = " (recommended)"
 ARBITER_RECOMMENDS = "The Arbiter recommends: {name}"
 # The Arbiter's "accept" is this choice where offered, else the plain approve or close.
@@ -79,6 +84,8 @@ ACCEPTS = ("accept-and-log", "approve", "accept-close")
 # What a choice runs: the CLI command of the same name.
 OVERRIDE, SEND_BACK, ABORT, NOTE = "override", "send_back", "abort", "note"
 SIGN_OFF = "sign_off"  # `relay approve`, then `relay next`
+ACCEPT_TESTS = "accept_tests"  # the owner's acceptance of one run, then `relay next`
+CLOSE_UNVERIFIED = "close_unverified"  # `relay override done --unverified`
 
 BRIEF = "brief.md"
 
@@ -179,6 +186,12 @@ def choices(status: dict, reports=None) -> list[Choice]:
     if kind == GATE_ARBITER_ESCALATION:
         staying, leaving = _arbiter_options(gate)
         offered += staying
+    if gate.get("accept_tests"):
+        commit = str(gate["accept_tests"].get("commit") or "unknown")[:12]
+        offered.append(Choice("accept-tests", ACCEPT_TESTS_WORDS.format(commit=commit), ACCEPT_TESTS))
+    if kind == GATE_REPORT_UNCLEAR:
+        offered.append(Choice("ask-again", ASK_AGAIN_WORDS.format(role=board_view.role_title(next_phase)),
+                              OVERRIDE, (next_phase,)))
     if kind == GATE_APPROVAL_OUTDATED:
         offered.append(Choice("approve-commit", APPROVE_COMMIT_WORDS, SIGN_OFF, (next_phase,)))
     elif gate["approve_command"]:
@@ -191,8 +204,10 @@ def choices(status: dict, reports=None) -> list[Choice]:
         offered.append(Choice("approve-commit", APPROVE_COMMIT_HERE_WORDS, SIGN_OFF))
     if kind == GATE_ARBITER_UNREADABLE:
         offered.append(Choice("ask-arbiter-again", ASK_ARBITER_AGAIN_WORDS, OVERRIDE, (ARBITER,)))
+    if kind in (GATE_NOT_VERIFIED, GATE_REPORT_UNCLEAR, GATE_APPROVAL_OUTDATED):
+        offered.append(Choice("close-unverified", CLOSE_UNVERIFIED_WORDS, CLOSE_UNVERIFIED))
     # One way to close on a card: move-to leaves out `done` where a close is offered.
-    closes = any(choice.targets == ("done",) for choice in offered + leaving)
+    closes = kind in (GATE_NOT_VERIFIED, GATE_REPORT_UNCLEAR) or any(choice.targets == ("done",) for choice in offered + leaving)
     phases = tuple(PIPELINE_ORDER) + (() if closes else ("done",))
     offered += [Choice("move-to", MOVE_TO_WORDS.format(phase=A_PHASE_YOU_NAME), OVERRIDE, phases),
                 Choice("abort", ABORT_WORDS, ABORT),
@@ -223,6 +238,15 @@ def _report_hash(task_dir: Path, name: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
+def _uncommitted(folder: str | None) -> list[str] | str | None:
+    if not folder or not Path(folder).is_dir():
+        return None
+    try:
+        return evidence.uncommitted_changes(Path(folder))
+    except evidence.GitCannotSay as problem:
+        return str(problem)
+
+
 def seen_digest(status: dict) -> str:
     """A short fingerprint of what the owner decides on: the step, the gate
     and its reasons, every report on the task, Relay's latest test run, the
@@ -237,7 +261,7 @@ def seen_digest(status: dict) -> str:
             "reports": [[name, _report_hash(task_dir, name)] for name in _report_names(task_dir)],
             "tests": status["test_runs"][-1] if status.get("test_runs") else None,
             "commit": audit_ledger.current_head(folder),
-            "uncommitted": evidence.uncommitted_changes(Path(folder)) if folder and Path(folder).is_dir() else None}
+            "uncommitted": _uncommitted(folder)}
     return hashlib.sha256(json.dumps(seen, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -331,7 +355,7 @@ def waiting_lines(config: dict, now: datetime) -> list[str]:
 def _standing_still_lines(config: dict) -> list[str]:
     lines = []
     for row in read_api.list_payload(config)["tasks"]:
-        if row["gate_state"] not in _MAY_STAND_STILL:
+        if row["gate_state"] not in _MAY_STAND_STILL and row["gate_kind"] != GATE_NOT_VERIFIED:
             continue
         state = read_api.load_run_state(row["task_id"], config) or {}
         still = why_it_stands_still(row["task_id"], row["latest_step"], state.get("worktree_path"), config)
@@ -376,9 +400,11 @@ def _choice_lines(task_id: str, status: dict, offered: list[Choice]) -> list[str
         guess = "yes" if status["task"]["deploy_intent"] else "no"
         lines.append(f"Moving on keeps the start-time guess: deploy={guess}.")
     command = f"{_CLI_CMD} decide {task_id} <choice> --step {status['latest_step']['step']} --gate {gate['kind']}"
-    if any(choice.action == SIGN_OFF for choice in offered):
+    if any(choice.action in (SIGN_OFF, ACCEPT_TESTS) for choice in offered):
         commit = audit_ledger.current_head(status["task"].get("worktree_path"))
-        lines += ["", f"The checkout is at commit {(commit or 'unknown')[:12]}. approve-commit approves that one only."]
+        named = " and ".join(choice.name for choice in offered if choice.action in (SIGN_OFF, ACCEPT_TESTS))
+        lines += ["", f"The checkout is at commit {(commit or 'unknown')[:12]}. {named} "
+                      f"{'are' if ' and ' in named else 'is'} for that one only."]
         command += f" --seen {seen_digest(status)}"
     lines += ["", CommandLine(command)]
     return lines
@@ -424,6 +450,30 @@ def _test_lines(status: dict) -> list[str]:
     return [f"Relay's own check: {evidence.summary(run)}"]
 
 
+def proof_lines(gate: dict) -> list[str]:
+    """What a verified close still needs, and what the owner is asked to
+    accept about the tests. A name in it can be a role's."""
+    lines = []
+    if gate.get("missing"):
+        lines.append("Missing for a verified close:")
+        lines += [f"- {printable(line, QUOTED_LIMIT)}" for line in gate["missing"]]
+    elif gate["kind"] == GATE_REPORT_UNCLEAR:
+        lines.append(f"Why Relay stopped: {printable(gate['reason'], QUOTED_LIMIT)}.")
+    run = gate.get("accept_tests")
+    if not run:
+        return lines
+    if run.get("command_differs_from_base"):
+        lines += [f"Test command now: {printable(run.get('command'), QUOTED_LIMIT)}",
+                  f"On the base: {printable(run.get('base_command') or '(none)', QUOTED_LIMIT)}"]
+    if run.get("harness_changed"):
+        lines.append(f"Changed test files: {evidence.listed_printable(run['harness_changed'])}")
+    if run.get("harness_unchecked"):
+        lines.append(f"Not checked: {printable(run['harness_unchecked'], QUOTED_LIMIT)}")
+    if isinstance(run.get("tests_drop"), dict):
+        lines.append(printable(evidence.drop_sentence(run["tests_drop"]), QUOTED_LIMIT))
+    return lines
+
+
 def card_lines(task_id: str, config: dict, now: datetime) -> list[str]:
     """One task's gate card, as a code block (as_code_block). A task not
     waiting on the owner gets one sentence about where it is, and no choices."""
@@ -438,7 +488,8 @@ def card_lines(task_id: str, config: dict, now: datetime) -> list[str]:
     if not view["waiting"]:
         still = (why_it_stands_still(task_id, latest, status["task"].get("worktree_path"), config)
                  if status["gate"]["state"] in _MAY_STAND_STILL else None)
-        return as_code_block(wrapped(lines + ["", still or view["headline"]]))
+        closed = [RoleTextLine(printable(line, SENTENCE_LIMIT)) for line in view.get("close_lines", [])]
+        return as_code_block(wrapped(lines + ["", still or view["headline"]] + closed))
     offered = choices(status, reports)
     recommended = recommended_choice(status, offered)
     if view["relay_warning"]:
@@ -453,6 +504,7 @@ def card_lines(task_id: str, config: dict, now: datetime) -> list[str]:
               _headline(view["headline"], headline_step, reports)]
     lines += _test_lines(status)
     lines += [RoleTextLine(printable(line, QUOTED_LIMIT)) for line in view.get("sizing_lines", [])]
+    lines += [RoleTextLine(line) for line in proof_lines(status["gate"])]
     if view["capped"]:
         lines.append(f"{view['capped']['label']}: {view['capped']['sentence']}")
     lines += _findings_lines(view["findings"]) + ["", view["ask"]]

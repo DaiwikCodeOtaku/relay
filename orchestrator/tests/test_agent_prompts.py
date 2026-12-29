@@ -253,9 +253,11 @@ STANDING_RULES = {
 # shared rule on running long commands from a named file (context/DECISIONS.md).
 # reviewer.md and arbiter.md were raised to exactly what they then measured
 # for the sizing judgment of relay-sizing-upgrade (context/DECISIONS.md).
+# tester.md and security.md were raised to exactly what they then measured,
+# for the sentence on an empty findings section (context/DECISIONS.md).
 LONGEST_LINE_OF_PROSE = 450
-WORD_CEILINGS = {"builder.md": 2596, "reviewer.md": 3816, "tester.md": 3751,
-                 "security.md": 3133, "arbiter.md": 1700}
+WORD_CEILINGS = {"builder.md": 2596, "reviewer.md": 3816, "tester.md": 3778,
+                 "security.md": 3153, "arbiter.md": 1700}
 ROLE_FILES_WITH_NO_SIZE_LIMIT = ["architect.md", "designer.md", "ops.md"]
 
 

@@ -31,6 +31,8 @@ import read_api
 import settings
 from settings import DEFAULT_CONFIG, VALID_PHASES, VALID_STATUSES, VALID_VERDICTS
 from tests.arbiter_fixtures import finish_arbiter, passing_runs
+from tests.git_fixtures import give_a_checkout
+from tests.report_fixtures import findings_for
 
 GOLDEN_PATH = Path(__file__).resolve().parent / "fixtures" / "ledger_golden" / "walk.json"
 TASK_ID = "golden"
@@ -62,7 +64,7 @@ class Walk:
         latest = read_api.status_payload(TASK_ID, self.config)["latest_step"]
         (settings.TASKS_DIR / TASK_ID / latest["artifact"]).write_text(
             f"---\ntask_id: {TASK_ID}\nphase: {latest['phase']}\nstep: {latest['step']}\n"
-            f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n")
+            f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n{findings_for(verdict)}")
 
     def act(self, name: str, run) -> None:
         """Run one action, check it succeeded, and record what it left."""
@@ -107,6 +109,7 @@ def _sqlite_config(tmp_path: Path, monkeypatch) -> dict:
     """A sqlite config on a fresh temp ledger, with the owner's gate after
     the plan on and the gate after the brief off."""
     monkeypatch.setattr(settings, "TASKS_DIR", tmp_path / "tasks")
+    monkeypatch.setattr(settings, "REGISTRY_PATH", tmp_path / "registry.yaml")
     monkeypatch.setattr(settings, "_db_connection", None)
     db_path = tmp_path / "relay.db"
     monkeypatch.setenv("RELAY_DB_PATH", str(db_path))
@@ -149,6 +152,7 @@ def walk(tmp_path: Path, monkeypatch) -> Walk:
         return run
 
     walk.act("start", lambda: commands.cmd_start(TASK_ID, auto=False, config=config))
+    give_a_checkout(TASK_ID, config)
     walk.act("designer ready-for-architect", finish_then_next("ready-for-architect"))
     walk.act("architect ready-for-builder, deploy yes", finish_then_next("ready-for-builder",
                                                                          "deploy: yes\n"))

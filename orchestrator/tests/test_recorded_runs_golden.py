@@ -101,6 +101,11 @@ CASES = {
 }
 
 
+# These went on to the Reviewer before. A build with no test run behind it
+# now stops for the owner, whatever its risk (evidence gates, 2026-12-29).
+STOPS_NOW = {"not-run", "every-run-in-one-task"}
+
+
 def case_outputs(name: str, config: dict) -> dict:
     runs, accepted = CASES[name]
     return _outputs_for(f"golden-{name}", config, runs, accepted)
@@ -112,7 +117,13 @@ def _golden() -> dict:
 
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_a_recorded_run_reads_back_exactly_as_before(config, case):
-    assert case_outputs(case, config) == _golden()[case]
+    outputs, before = case_outputs(case, config), _golden()[case]
+    if case in STOPS_NOW:
+        assert '"state": "ready"' in before.pop("gate") and before.pop("printed_gate") == ""
+        gate = json.loads(outputs.pop("gate"))
+        assert (gate["state"], gate["kind"], gate["next_phase"]) == ("waiting_on_owner", "approval", "reviewer")
+        assert "Approval required" in outputs.pop("printed_gate")
+    assert outputs == before
 
 
 def test_the_golden_file_covers_every_recorded_payload():

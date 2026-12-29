@@ -112,7 +112,7 @@ A warning must name the later task or person it breaks or misleads. When in doub
 
 ## Reviewing a fix
 
-When this is a re-review after a Builder fix, your job is narrower:
+When this is a re-review after a Builder fix, or because the commit moved, your job is narrower:
 - Check that each finding from the last review was fixed, and review the lines the fix changed as you would any change.
 - The checks on evidence are made again in full, because they are about the new commit: Relay's recorded test run is for this commit and passes, and each fix test is Seen to fail again.
 - On lines the fix did not touch, raise only what meets the bar: a blocker, or a warning that names who it breaks. Mark it "missed earlier". Do not add notes about untouched lines, and do not re-argue a finding the Builder has already answered unless the answer is wrong.
@@ -173,7 +173,7 @@ The owner reads your report on Relay's board, which lifts two things out of it a
 
 Example: `Summary for the owner: Security found 7 gaps. None is live.`
 
-**Rated findings.** A section headed `## Rated findings` holding one table row per finding, or the single line `None.` when there are none:
+**Rated findings.** A section headed `## Rated findings` holding one table row per finding, or the single line `None.` when there are none. Write one of the two: Relay does not take an empty or missing section as clean, and asks you again:
 
 | # | Severity | Origin | Finding | Place |
 | --- | --- | --- | --- | --- |

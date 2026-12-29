@@ -14,10 +14,12 @@ import commands
 import db
 import gate_card
 import read_api
+import run_state
 import settings
 from settings import DEFAULT_CONFIG, VALID_PHASES, VALID_STATUSES, VALID_VERDICTS
 from tests.arbiter_fixtures import finish_arbiter
-from tests.git_fixtures import build_in
+from tests.git_fixtures import build_in, give_a_checkout
+from tests.report_fixtures import findings_for
 
 
 @pytest.fixture
@@ -43,15 +45,21 @@ def finish_step(task_id: str, config: dict, verdict: str, extra_frontmatter: str
     latest = read_api.status_payload(task_id, config)["latest_step"]
     (settings.TASKS_DIR / task_id / latest["artifact"]).write_text(
         f"---\ntask_id: {task_id}\nphase: {latest['phase']}\nstep: {latest['step']}\n"
-        f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n")
+        f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n{findings_for(verdict)}")
 
 
-def task_at(task_id: str, config: dict, verdicts: list[tuple[str, str]]) -> None:
-    """Start a task and walk it through these verdicts, stopping wherever `relay next` stops."""
+def _started(task_id: str, config: dict) -> None:
     task_dir = settings.TASKS_DIR / task_id
     task_dir.mkdir(parents=True)
     (task_dir / "brief.md").write_text("# Brief\n")
     assert commands.cmd_start(task_id, auto=False, config=config) == 0
+
+
+def task_at(task_id: str, config: dict, verdicts: list[tuple[str, str]]) -> None:
+    """Start a task and walk it through these verdicts, stopping wherever `relay next` stops."""
+    _started(task_id, config)
+    if settings._sqlite_enabled(config):
+        give_a_checkout(task_id, config)
     for verdict, extra_frontmatter in verdicts:
         finish_step(task_id, config, verdict, extra_frontmatter)
         assert commands.cmd_next(task_id, auto=False, config=config) == 0
@@ -88,7 +96,7 @@ def before_the_stop_card(out: str, task_id: str, config: dict) -> str:
 
 def task_in_repo(task_id: str, config: dict, repo: Path, verdicts) -> None:
     """Like task_at, with the task's worktree pointed at `repo` from the start."""
-    task_at(task_id, config, [])
+    _started(task_id, config)
     build_in(task_id, config, repo, branch=None)
     for verdict, extra_frontmatter in verdicts:
         finish_step(task_id, config, verdict, extra_frontmatter)
@@ -96,6 +104,30 @@ def task_in_repo(task_id: str, config: dict, repo: Path, verdicts) -> None:
 
 
 UP_TO_BUILD = UP_TO_REVIEW[:-1]
+
+
+CLEAN = {"designer": ("ready-for-architect", ""), "architect": ("ready-for-builder", "deploy: no\n"),
+         "builder": ("ready-for-review", ""), "reviewer": ("approved", ""), "tester": ("pass", ""),
+         "security": ("secure", "")}
+
+
+def walk_to_a_close(task_id: str, config: dict) -> None:
+    """From wherever a started task is, let every role pass, so that it
+    closes as completed with its proof: a closed task for a test that is
+    about something else."""
+    if settings._sqlite_enabled(config) and not run_state.load_run_state(task_id, config).get("worktree_path"):
+        give_a_checkout(task_id, config)
+    for _ in range(2 * len(CLEAN)):
+        status = read_api.status_payload(task_id, config)
+        if status["task"]["status"] == "completed":
+            return
+        gate = status["gate"]
+        if gate["state"] == "waiting_on_owner" and gate["next_phase"]:
+            assert commands.cmd_override(task_id, gate["next_phase"], config) == 0
+            continue
+        finish_step(task_id, config, *CLEAN[status["latest_step"]["phase"]])
+        assert commands.cmd_next(task_id, auto=False, config=config) == 0
+    raise AssertionError(f"{task_id} did not close: {status['gate']}")
 
 
 def current(task_id: str, config: dict) -> tuple[str, str]:

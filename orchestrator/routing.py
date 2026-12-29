@@ -4,6 +4,7 @@ share. Nothing here has side effects.
 """
 
 import dataclasses
+import functools
 from dataclasses import dataclass, field
 
 import arbiter
@@ -160,6 +161,7 @@ ROUTE_COMPLETE = "complete"                        # the workflow is done
 ROUTE_COMPLETE_SKIPPING_OPS = "complete_skipping_ops"  # done: not a deploy task
 ROUTE_OWNER_GATE = "owner_gate"                    # stop for the owner
 ROUTE_RETRY_LIMIT = "retry_limit"                  # stop: too many automatic rounds in a row
+ROUTE_TEST_FIRST = "test_first"                    # Relay runs the tests on this commit, then decides again
 
 # Why the owner is needed (RoutingDecision.gate_kind).
 GATE_APPROVAL = "approval"                      # approve moving to next_phase
@@ -175,6 +177,8 @@ GATE_ARBITER_ESCALATION = "arbiter_escalation"    # the Arbiter asks the owner t
 GATE_ARBITER_NEEDS_OWNER = "arbiter_needs_owner"  # the Arbiter's ruling needs the owner's yes
 GATE_ARBITER_UNREADABLE = "arbiter_unreadable"    # Relay could not act on the Arbiter's report
 GATE_RISK_UNANSWERED = "risk_unanswered"          # the Reviewer did not answer the sizing hint
+GATE_REPORT_UNCLEAR = "report_unclear"            # a passing report does not state, or contradicts, its findings
+GATE_NOT_VERIFIED = "not_verified"                # the task cannot close or open Ops: something is not proven
 GATE_APPROVAL_OUTDATED = "approval_outdated"      # you approved another commit than the one that would close
 
 # HIGH_VERDICTS and WARNING_VERDICTS live in arbiter.py and are imported
@@ -191,7 +195,7 @@ PHASES_FIXED_BY_BUILDER = ("reviewer", "tester", "security", ARBITER)
 # work to accept or reject, or a limit on rounds stopped the task.
 SEND_BACK_GATE_KINDS = (GATE_APPROVAL, GATE_OWNER_DECISION, GATE_RETRY_LIMIT, GATE_FIX_ROUNDS,
                         GATE_ARBITER_ESCALATION, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE,
-                        GATE_RISK_UNANSWERED, GATE_APPROVAL_OUTDATED)
+                        GATE_RISK_UNANSWERED, GATE_APPROVAL_OUTDATED, GATE_REPORT_UNCLEAR, GATE_NOT_VERIFIED)
 
 # Where a move-on that needs the owner would close the task.
 _CLOSING_OUTCOMES = (ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS)
@@ -251,6 +255,12 @@ class RoutingDecision:
     # Set when the report was routed as the verdict its introduced and
     # uncertain findings alone give (finding_origin.Reroute).
     reroute: object | None = None
+    # Set at the not_verified gate: what is missing, in sentences, and
+    # whether accepting Relay's run of the changed tests is all of it.
+    missing: tuple[str, ...] = ()
+    accepts_tests: bool = False
+    # Set when Relay's own run on the commit that would close did not pass.
+    failed_at_the_door: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +290,8 @@ class _Draft:
     reroute: object | None = None
     security_stands_at: int | None = None
     security_report_waiting: bool = False
+    report_problem: str | None = None
+    look: object | None = None
     next_phase: str | None = None
     needs_human: bool = False
     reason_parts: list[str] = field(default_factory=list)
@@ -350,6 +362,44 @@ def _security_already_passed(draft: _Draft) -> None:
                                   "beside the Reviewer, so it does not run again")
 
 
+def _first_missing_review(draft: _Draft) -> None:
+    """A clean pass goes on to the first role this commit still needs, not
+    to the next one in the table: a role that already judged the commit is
+    not sent again, and one that judged an earlier commit is (door.look).
+    With none missing, on to Ops or the close, where the door is checked."""
+    if (draft.look is None or draft.look.commit is None or draft.phase not in arbiter.CLEAN_PASS
+            or draft.next_phase not in ("tester", "security", "ops")):
+        return
+    target = draft.look.missing[0] if draft.look.missing else "ops"
+    if target == draft.next_phase or (target == "tester" and draft.phase == "security"
+                                      and not _tester_ran_since_last_build(draft.state)):
+        return  # the second is the old-order redirect's, which says so
+    draft.next_phase = target
+    if target != "ops":
+        draft.reason_parts.append(f"commit {draft.look.commit[:12]} has no {target.capitalize()} review yet")
+    elif draft.phase == "tester" and draft.security_stands_at is not None:
+        return
+    else:
+        draft.reason_parts.append(f"every role this task needs has reviewed commit {draft.look.commit[:12]}")
+
+
+def _ops_already_reported(draft: _Draft) -> RoutingDecision | None:
+    """Ops reported on this very commit before the proof was complete: go
+    back to what it said, and do not run it twice."""
+    if (draft.look is None or draft.phase == "ops" or draft.next_phase != "ops"
+            or not draft.state.get("deploy_intent") or draft.look.ops_verdict is None):
+        return None
+    step, verdict = draft.look.ops_verdict
+    if verdict == "deployed":
+        return RoutingDecision(ROUTE_COMPLETE, None,
+                               f"{draft.reason}; Ops already deployed this commit at step {step}")
+    if verdict == "deploy-ready":
+        return RoutingDecision(ROUTE_OWNER_GATE, None,
+                               f"{draft.reason}; Ops said deploy-ready on this commit at step {step}",
+                               gate_kind=GATE_DEPLOY_APPROVAL)
+    return None
+
+
 def _loopback(draft: _Draft) -> None:
     """Note whether the table's answer goes back to an earlier phase. Noted
     here, before the old-order redirect (security -> tester), so that
@@ -384,16 +434,30 @@ def _new_test_command(draft: _Draft) -> None:
 
 
 def _no_tests(draft: _Draft) -> None:
-    """Work that is not risky gets no Tester: Relay's own run at the
-    Builder's step is its only test evidence. When Relay could run nothing
-    (no test command in the repo's profile), the owner decides before it
-    goes on."""
+    """Relay could run no tests on the Builder's work (no test command in
+    the repo's profile), or could not tell how many ran. Such a task can
+    never finish as completed, so the owner decides now and not after every
+    review. The Builder is not sent back: its work may be fine."""
     test_run = draft.test_run
-    if (not draft.sizing.risky and draft.phase == "builder" and draft.verdict == "ready-for-review"
-            and test_run and test_run.get("outcome") == evidence.OUTCOME_NOT_RUN):
+    if (draft.phase, draft.verdict) != ("builder", "ready-for-review") or not test_run:
+        return
+    if test_run.get("outcome") == evidence.OUTCOME_NOT_RUN:
         draft.needs_human = True
-        draft.reason_parts.append(f"Relay ran no tests ({test_run.get('reason') or 'no test command'})"
-                                  " and no Tester will, so the owner decides")
+        draft.reason_parts.append(f"Relay ran no tests ({test_run.get('reason') or 'no test command'}), "
+                                  "so the owner decides")
+    elif test_run.get("outcome") == evidence.OUTCOME_NOT_COUNTED:
+        draft.needs_human = True
+        draft.reason_parts.append(f"{test_run.get('reason')} The owner decides")
+
+
+def _report_unclear(draft: _Draft) -> RoutingDecision | None:
+    """A passing report that does not state its findings, or whose findings
+    contradict its verdict, stops for the owner (finding_origin.report_problem).
+    Asking the role again is his choice, so nothing repeats by itself."""
+    if draft.report_problem is None or _tests_block(draft.phase, draft.verdict, draft.test_run):
+        return None
+    return RoutingDecision(ROUTE_OWNER_GATE, draft.phase, draft.report_problem,
+                           gate_kind=GATE_REPORT_UNCLEAR)
 
 
 REROUTE_WOULD_CLOSE = ("the report was routed on findings already on the base, and moving on "
@@ -632,13 +696,21 @@ def _move_on(draft: _Draft, ruling: "arbiter.Ruling", trigger: "arbiter.Trigger"
     task's sizing and with the trigger's own test run, unless the move needs
     the owner: Security still holds a high, Relay's latest test run did not
     pass, or the move would close the task or reach Ops."""
-    clean = decide_routing(draft.state, trigger.phase, arbiter.CLEAN_PASS[trigger.phase],
-                           draft.config, test_run=draft.test_run,
-                           test_command_confirmed=draft.test_command_confirmed, sizing=draft.sizing,
-                           security_stands_at=draft.security_stands_at)
+    a_clean_pass = functools.partial(
+        decide_routing, draft.state, trigger.phase, arbiter.CLEAN_PASS[trigger.phase], draft.config,
+        test_run=draft.test_run, test_command_confirmed=draft.test_command_confirmed, sizing=draft.sizing,
+        security_stands_at=draft.security_stands_at)
+    clean = a_clean_pass(look=draft.look)
+    if clean.failed_at_the_door:
+        short_of_the_door = a_clean_pass()
+        if not reaches_the_door(short_of_the_door):
+            clean = short_of_the_door  # the next role is the owner's to send, as the warning below says
+    if (clean.gate_kind == GATE_NOT_VERIFIED or clean.outcome == ROUTE_TEST_FIRST
+            or clean.next_phase == "builder"):  # the door is shut: no yes of the owner's opens it
+        return dataclasses.replace(clean, ruling=ruling, trigger=trigger)
     closes = clean.outcome in _CLOSING_OUTCOMES or (
         clean.outcome == ROUTE_OWNER_GATE and clean.next_phase == "done")
-    because = _move_on_needs_owner(draft, clean, closes)
+    because = _move_on_needs_owner(draft, clean, closes, trigger)
     if because:
         return RoutingDecision(ROUTE_OWNER_GATE, "done" if closes else clean.next_phase,
                                "the Arbiter ruled to move on, and " + "; ".join(because)
@@ -652,9 +724,21 @@ def _move_on(draft: _Draft, ruling: "arbiter.Ruling", trigger: "arbiter.Trigger"
                                reason=f"the Arbiter ruled to move on; {clean.reason}")
 
 
-def _move_on_needs_owner(draft: _Draft, clean: RoutingDecision, closes: bool) -> tuple[str, ...]:
+def _trigger_holds_a_high(draft: _Draft, trigger: "arbiter.Trigger") -> bool:
+    """Whether the report the Arbiter ruled on holds a high the owner has
+    not accepted: by its verdict, or by its table (door.look)."""
+    review = draft.look.reviews.get(trigger.phase) if draft.look is not None else None
+    if review is not None and review.step == trigger.step:
+        return review.standing_high
+    return (trigger.phase, trigger.verdict) in HIGH_VERDICTS
+
+
+def _move_on_needs_owner(draft: _Draft, clean: RoutingDecision, closes: bool,
+                         trigger: "arbiter.Trigger") -> tuple[str, ...]:
     """Why a move-on is the owner's to approve, in Relay's words."""
     because = list(_standing_warnings(draft))
+    if _trigger_holds_a_high(draft, trigger):
+        because.append(f"the {trigger.phase.capitalize()}'s report holds a high, which only you can accept")
     if closes:
         because.append("moving on would close the task")
     elif clean.next_phase == "ops":
@@ -787,10 +871,16 @@ def _security_report_waiting(draft: _Draft) -> RoutingDecision | None:
 # - a Security pass that still stands changes the Tester's route after sizing
 #   and before every rule that reads the next phase, so reaching Ops or
 #   closing the task from there is gated exactly as it is after Security;
+# - the first missing review changes the route after the loop back is noted,
+#   so a role asked again never counts as an automatic round, and only for a
+#   route that goes forward;
 # - tests-beat-words comes before the Arbiter's trigger (a failing run goes
 #   to the Builder with no Arbiter) and before the new-test-command rule (a
 #   failing run never gates); it replaces the reason and the route, so the
 #   rules after it add to its reason, not the table's;
+# - an unclear report stops after tests-beat-words, since a failing run sends
+#   the work back whatever the report says, and before every rule that reads
+#   the verdict as an answer, the Arbiter's trigger included;
 # - the Arbiter's trigger comes before the completion, the redirect and the
 #   owner gate, so a report that calls the Arbiter goes to it whatever the
 #   table or another reason for a gate says; the Arbiter's move-on asks
@@ -803,6 +893,8 @@ def _security_report_waiting(draft: _Draft) -> RoutingDecision | None:
 #   Arbiter's trigger's place among them, does not matter, except that the
 #   Reviewer's missing answer to the sizing hint comes before the Arbiter's
 #   trigger: the owner decides that first, and his choices include send-back;
+# - what Ops already said of this commit is gone back to before Ops, or the
+#   close in its place, would be reached;
 # - the redirect runs before ops-only-for-deploy, so a redirected task goes
 #   to the Tester and is not completed for skipping Ops;
 # - the owner gate comes before the retry limit: a loop back that needs the
@@ -818,15 +910,18 @@ _RULES = (
     _sizing,
     _security_already_passed,
     _loopback,
+    _first_missing_review,
     _tests_beat_words,
     _new_test_command,
     _no_tests,
+    _report_unclear,
     _rerouted_report_needs_owner,
     _missing_deploy_flag,
     _risk_unanswered,
     _arbiter_trigger,
     _complete,
     _legacy_tester_redirect,
+    _ops_already_reported,
     _ops_only_for_deploy,
     _owner_gate_kind,
     _retry_limit,
@@ -848,7 +943,9 @@ def decide_routing(state: dict, phase: str, verdict: str, config: dict, *,
                    reroute=None,
                    origins_not_read: str | None = None,
                    security_stands_at: int | None = None,
-                   security_report_waiting: bool = False) -> RoutingDecision:
+                   security_report_waiting: bool = False,
+                   report_problem: str | None = None,
+                   look=None) -> RoutingDecision:
     """Decide what follows `phase` finishing with `verdict`. Reads only.
 
     `planned_deploy` is the Architect plan's deploy flag (None when missing or
@@ -888,6 +985,14 @@ def decide_routing(state: dict, phase: str, verdict: str, config: dict, *,
     `security_report_waiting` is True when the step is the Reviewer's and
     such a report on the same commit is ready to become the next step.
 
+    `report_problem` is why a passing report cannot be acted on as it is
+    written (finding_origin.report_problem), or None.
+
+    `look` is where the task stands at the door (door.look): given, no
+    decision closes the task or reaches Ops unless everything that needs is
+    there (_at_the_door). None, as in a test of the table alone, leaves the
+    door out; the ledger still refuses the move without proof.
+
     The rules are in _RULES, applied in order; each one's docstring says
     what it does."""
     if loop_counts is None:
@@ -901,8 +1006,12 @@ def decide_routing(state: dict, phase: str, verdict: str, config: dict, *,
                    latest_task_test_run=latest_task_test_run, loop_counts=loop_counts,
                    already_routed=already_routed, judgment=judgment, reroute=reroute,
                    security_stands_at=security_stands_at,
-                   security_report_waiting=security_report_waiting)
-    return _with_origins(_apply_rules(draft), reroute, origins_not_read)
+                   security_report_waiting=security_report_waiting,
+                   report_problem=report_problem, look=look)
+    decision = _apply_rules(draft)
+    if look is not None and force_phase is None:
+        decision = _at_the_door(draft, decision)
+    return _with_origins(decision, reroute, origins_not_read)
 
 
 def _apply_rules(draft: _Draft) -> RoutingDecision:
@@ -915,6 +1024,117 @@ def _apply_rules(draft: _Draft) -> RoutingDecision:
     return RoutingDecision(ROUTE_ADVANCE, draft.next_phase, draft.reason,
                            counts_as_retry=draft.routed_back,
                            redirected_to_tester=draft.redirected_to_tester)
+
+
+_REVIEWS = tuple(arbiter.CLEAN_PASS)
+
+
+def reaches_the_door(decision: RoutingDecision) -> bool:
+    """Whether a decision closes the task, goes into Ops, or asks the owner
+    to do either."""
+    return (decision.outcome in _CLOSING_OUTCOMES or decision.gate_kind == GATE_DEPLOY_APPROVAL
+            or (decision.next_phase in ("ops", "done") and decision.outcome in (ROUTE_ADVANCE, ROUTE_OWNER_GATE)))
+
+
+def _at_the_door(draft: _Draft, decision: RoutingDecision) -> RoutingDecision:
+    """The decision, when nothing it needs is missing or it does not reach
+    the door. Otherwise what gets the task nearer: a failing run goes to the
+    Builder, a missing run is made, a role that has not seen the commit
+    reviews it. What none of those can put right waits for the owner, and
+    so does a role that already ran again too often on this build."""
+    look = draft.look
+    if decision.outcome == ROUTE_ADVANCE and decision.next_phase in look.too_many_repeats:
+        return dataclasses.replace(_not_verified(draft, decision), ruling=decision.ruling, trigger=decision.trigger)
+    if _is_a_repeat_on_a_new_commit(draft, decision):
+        return _tests_before_the_reviews(draft, decision)
+    if not reaches_the_door(decision) or look.open:
+        return decision
+    return dataclasses.replace(_what_the_door_needs(draft, decision), ruling=decision.ruling,
+                               trigger=decision.trigger)
+
+
+def _is_a_repeat_on_a_new_commit(draft: _Draft, decision: RoutingDecision) -> bool:
+    """A clean pass goes on to a review of a commit Relay's tests have not
+    passed on: someone committed since the last run."""
+    look = draft.look
+    return (decision.outcome == ROUTE_ADVANCE and decision.next_phase in look.missing
+            and draft.phase in arbiter.CLEAN_PASS and not look.blockers
+            and bool(look.needs_run or look.failed))
+
+
+def _tests_before_the_reviews(draft: _Draft, decision: RoutingDecision) -> RoutingDecision:
+    """No role reviews a commit whose tests fail."""
+    if draft.look.failed:
+        return _failed_at_the_door(draft)
+    return _tests_first(draft, decision)
+
+
+def _tests_first(draft: _Draft, decision: RoutingDecision) -> RoutingDecision:
+    return RoutingDecision(ROUTE_TEST_FIRST, decision.next_phase or "done",
+                           f"{draft.reason or decision.reason}; Relay first runs the tests on commit "
+                           f"{draft.look.commit[:12]}")
+
+
+def _what_the_door_needs(draft: _Draft, decision: RoutingDecision) -> RoutingDecision:
+    look = draft.look
+    if look.blockers or look.too_many_repeats:
+        return _not_verified(draft, decision)
+    if look.failed:
+        return _failed_at_the_door(draft)
+    if look.needs_run:
+        return _tests_first(draft, decision)
+    if look.missing:
+        role = look.missing[0]
+        return RoutingDecision(ROUTE_ADVANCE, role,
+                               f"{draft.reason or decision.reason}; commit {look.commit[:12]} has no "
+                               f"{role.capitalize()} review yet")
+    if look.changed_tests is None:
+        return _high_waits_for_the_owner(draft, decision)
+    return _not_verified(draft, decision)
+
+
+def _high_waits_for_the_owner(draft: _Draft, decision: RoutingDecision) -> RoutingDecision:
+    """All that is missing is the owner's acceptance of a high: his gate,
+    where approving the move is that acceptance (door.accept_highs)."""
+    if decision.outcome == ROUTE_OWNER_GATE and decision.gate_kind != GATE_DEPLOY_APPROVAL:
+        return decision
+    return RoutingDecision(ROUTE_OWNER_GATE, decision.next_phase or "done",
+                           f"{draft.reason or decision.reason}; {'; '.join(draft.look.what_is_missing())}",
+                           gate_kind=GATE_APPROVAL, send_back_recommended=True)
+
+
+def _failed_at_the_door(draft: _Draft) -> RoutingDecision:
+    """Relay's own run on the final commit did not pass: an automatic round
+    to the Builder, counted like any other."""
+    reason = f"{draft.look.failed}; back to the builder"
+    if not check_retry_limit(draft.state, "builder", draft.config):
+        return RoutingDecision(ROUTE_RETRY_LIMIT, "builder", reason, gate_kind=GATE_RETRY_LIMIT)
+    return RoutingDecision(ROUTE_ADVANCE, "builder", reason, counts_as_retry=True, failed_at_the_door=True)
+
+
+def decide_open_ops(state: dict, config: dict, look) -> RoutingDecision:
+    """What follows for a task whose open Ops step has no proof on record:
+    the proof first, then the same step (ROUTE_ADVANCE to ops)."""
+    reason = "Ops was started before Relay had proof for it"
+    draft = _Draft(state=state, phase="ops", verdict="", config=config, planned_deploy=None, force_phase=None,
+                   test_run=None, test_command_confirmed=False, sizing=sizing_module.FULL_CHAIN,
+                   arbiter_report=None, latest_task_test_run=None,
+                   loop_counts=arbiter.loop_counts(state.get("history"), [], VERDICTS_RELAY_TESTS),
+                   already_routed=False, look=look, reason_parts=[reason])
+    return _at_the_door(draft, RoutingDecision(ROUTE_ADVANCE, "ops", reason))
+
+
+def _not_verified(draft: _Draft, decision: RoutingDecision) -> RoutingDecision:
+    look = draft.look
+    missing = look.what_is_missing()
+    for role in look.too_many_repeats:
+        missing.append(f"the {role.capitalize()} has run again {draft.config.get('max_retries', 3)} times on this "
+                       "build, so another time is yours to ask for")
+    going = "go into Ops" if decision.next_phase == "ops" else "go on" if decision.next_phase in _REVIEWS else "close"
+    only_the_owner = look.changed_tests is not None and not (look.blockers or look.missing)
+    return RoutingDecision(ROUTE_OWNER_GATE, decision.next_phase or "done",
+                           f"The task cannot {going} as verified: {'; '.join(missing)}",
+                           gate_kind=GATE_NOT_VERIFIED, missing=tuple(missing), accepts_tests=only_the_owner)
 
 
 def _with_origins(decision: RoutingDecision, reroute, origins_not_read: str | None) -> RoutingDecision:

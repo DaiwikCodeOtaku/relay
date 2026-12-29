@@ -10,6 +10,7 @@ import read_api
 import routing
 import settings
 import sizing
+from tests.git_fixtures import give_a_checkout
 from tests.walk_fixtures import config, finish_step  # noqa: F401
 
 
@@ -143,12 +144,9 @@ def test_a_fix_starts_at_the_builder_and_ends_at_the_reviewer(config, capsys):
     out = capsys.readouterr().out
     assert "Phase: builder" in out and "Size: fix; risky: no" in out
     assert where("typo", config) == ("in_progress", "builder")
+    give_a_checkout("typo", config)
     finish_step("typo", config, "ready-for-review")
     assert commands.cmd_next("typo", auto=False, config=config) == 0
-    # This repo has no test command, so Relay ran no tests: the owner decides.
-    gate = read_api.gate_check_payload("typo", config)["gate"]
-    assert (gate["kind"], gate["next_phase"]) == ("approval", "reviewer")
-    assert commands.cmd_override("typo", "reviewer", config) == 0
     assert where("typo", config) == ("in_progress", "reviewer")
     finish_step("typo", config, "approved")
     assert commands.cmd_next("typo", auto=False, config=config) == 0
@@ -181,7 +179,7 @@ def test_a_brief_that_deploys_sets_the_deploy_intent(config):
     assert read_api.status_payload("ships", config)["task"]["deploy_intent"] is True
 
 
-def test_work_that_is_not_risky_stops_when_relay_ran_no_tests():
+def test_work_of_any_risk_stops_when_relay_ran_no_tests():
     not_run = {"outcome": "not_run", "reason": "no profile"}
     decision = routing.decide_routing({"history": []}, "builder", "ready-for-review", NO_GATES,
                                       sizing=FEATURE_SAFE, test_run=not_run)
@@ -189,7 +187,7 @@ def test_work_that_is_not_risky_stops_when_relay_ran_no_tests():
     assert "Relay ran no tests" in decision.reason
     risky = routing.decide_routing({"history": []}, "builder", "ready-for-review", NO_GATES,
                                    sizing=FEATURE_RISKY, test_run=not_run)
-    assert risky.outcome == routing.ROUTE_ADVANCE
+    assert (risky.outcome, risky.next_phase) == (routing.ROUTE_OWNER_GATE, "reviewer")
 
 
 # ---------------------------------------------------------------------------

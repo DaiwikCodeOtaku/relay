@@ -31,6 +31,7 @@ import sizing
 import timing
 from tests.git_fixtures import git
 from tests.test_finding_origin import MEDIUM_ON_THE_BASE, rated_text
+from tests.report_fixtures import findings_for
 from tests.sizing_fixtures import (  # noqa: F401  (launched and worktree are fixtures)
     change, launched, next_, phase_now, report, start, worktree,
 )
@@ -44,7 +45,7 @@ def security_report(task_id: str, step: int, verdict: str) -> Path:
     path = settings.TASKS_DIR / task_id / parallel_gates.holding_name(step)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"---\ntask_id: {task_id}\nphase: security\nstep: {step + 1}\n"
-                    f"verdict: {verdict}\n---\n\nBody.\n")
+                    f"verdict: {verdict}\n---\n\nBody.\n{findings_for(verdict)}")
     return path
 
 
@@ -228,10 +229,13 @@ def test_a_commit_after_security_ran_sends_the_task_to_security_again(config, wo
     reviewed(T, config, worktree, both, "approved", "secure", launched)
     next_(T, config, auto=True)
     change(worktree, "tests/test_views.py")  # the Tester commits a test
-    report(T, config, "pass")
+    report(T, config, "pass", commit=git(worktree, "rev-parse", "HEAD"))
+    next_(T, config, auto=True)
+    # The Reviewer has not seen that commit either, and goes first.
+    report(T, config, "approved")
     next_(T, config, auto=True)
     assert history(T, config)[-1] == ("security", None)
-    assert [call["phase"] for call in launched] == ["tester", "security"]
+    assert [call["phase"] for call in launched] == ["tester", "reviewer", "security"]
 
 
 def test_a_security_high_goes_to_the_builder_before_the_tester_runs(config, worktree, launched, both):
@@ -300,6 +304,9 @@ def test_a_commit_between_the_run_and_relay_next_leaves_the_report_unused(config
     assert history(T, config)[-1] == ("tester", None)
     assert records(T, config, parallel_gates.WHAT_ADOPTED) == []
     report(T, config, "pass")
+    next_(T, config, auto=True)
+    # The Reviewer judged the commit before it too, and goes first.
+    report(T, config, "approved")
     next_(T, config, auto=True)
     assert history(T, config)[-1] == ("security", None)
 

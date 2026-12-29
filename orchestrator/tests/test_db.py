@@ -30,6 +30,8 @@ import agents
 import commands
 from settings import VALID_PHASES, VALID_VERDICTS, VALID_STATUSES, DEFAULT_CONFIG
 from agents import artifact_name
+from tests.git_fixtures import git, give_a_checkout
+from tests.report_fixtures import findings_for
 from tests.hostile_yaml import (  # noqa: F401  (nothing_composed is a fixture)
     BAD_VALUE_NAMES, BAD_VALUES, SECURITYS_MERGE_KEYS, nothing_composed,
 )
@@ -63,6 +65,7 @@ def sqlite_env(tmp_path, monkeypatch):
     "post-init", not "pre-cutover".
     """
     monkeypatch.setattr(settings, "TASKS_DIR", tmp_path / "tasks")
+    monkeypatch.setattr(settings, "REGISTRY_PATH", tmp_path / "registry.yaml")
     monkeypatch.setattr(settings, "_db_connection", None)
     db_path = tmp_path / "relay.db"
     monkeypatch.setenv("RELAY_DB_PATH", str(db_path))
@@ -2598,12 +2601,13 @@ class TestNewPipelineEndToEnd:
     def _write(self, task_dir, step, phase, verdict, extra=""):
         (task_dir / f"{step:02d}-{phase}.md").write_text(
             f"---\ntask_id: {task_dir.name}\nphase: {phase}\nstep: {step}\n"
-            f"date: 2026-10-03\nverdict: {verdict}\n{extra}---\n\nBody.\n"
+            f"date: 2026-10-03\nverdict: {verdict}\n{extra}---\n\nBody.\n{findings_for(verdict)}"
         )
 
     def _run_to_security(self, config, task_id, deploy, deploy_at_start=False):
         task_dir = _make_task_dir_with_brief(settings.TASKS_DIR, task_id)
         assert commands.cmd_start(task_id, auto=False, config=config, deploy_intent=deploy_at_start) == 0
+        give_a_checkout(task_id, config)
         self._write(task_dir, 1, "designer", "ready-for-architect")
         assert commands.cmd_next(task_id, auto=False, config=config) == 0
         self._write(task_dir, 2, "architect", "ready-for-builder", f"pass: work\ndeploy: {deploy}\n")
@@ -2639,6 +2643,7 @@ class TestNewPipelineEndToEnd:
         config = {**sqlite_env, "human_gates": self.GATES_OFF}
         task_dir = _make_task_dir_with_brief(settings.TASKS_DIR, "pipe-legacy")
         assert commands.cmd_start("pipe-legacy", auto=False, config=config) == 0
+        give_a_checkout("pipe-legacy", config)
         self._write(task_dir, 1, "designer", "ready-for-architect")
         assert commands.cmd_next("pipe-legacy", auto=False, config=config) == 0
         self._write(task_dir, 2, "architect", "ready-for-builder", "deploy: no\n")
@@ -2657,6 +2662,7 @@ class TestNewPipelineEndToEnd:
     def test_recommend_no_build_stops_for_the_owner(self, sqlite_env, capsys):
         task_dir = _make_task_dir_with_brief(settings.TASKS_DIR, "pipe-nobuild")
         assert commands.cmd_start("pipe-nobuild", auto=False, config=sqlite_env) == 0
+        give_a_checkout("pipe-nobuild", sqlite_env)
         self._write(task_dir, 1, "designer", "recommend-no-build")
         capsys.readouterr()
         assert commands.cmd_next("pipe-nobuild", auto=False, config=sqlite_env) == 0
@@ -2682,15 +2688,18 @@ class TestReviewFindingsOnRouting:
         name it asked for (retries get names like 06-tester-pass-2.md)."""
         state = run_state.load_run_state(task_id, config)
         current = state["history"][-1]
+        if verdict == "ready-for-review":  # a Builder's round leaves a commit
+            git(state["worktree_path"], "commit", "-q", "--allow-empty", "-m", "a round")
         name = agents.artifact_name(current["phase"], current["step"], state)
         (settings.TASKS_DIR / task_id / name).write_text(
             f"---\ntask_id: {task_id}\nphase: {current['phase']}\nstep: {current['step']}\n"
-            f"date: 2026-10-03\nverdict: {verdict}\n{extra}---\n\nBody.\n"
+            f"date: 2026-10-03\nverdict: {verdict}\n{extra}---\n\nBody.\n{findings_for(verdict)}"
         )
 
     def _start_through_plan(self, config, task_id, deploy="no"):
         task_dir = _make_task_dir_with_brief(settings.TASKS_DIR, task_id)
         assert commands.cmd_start(task_id, auto=False, config=config) == 0
+        give_a_checkout(task_id, config)
         self._write(task_dir, 1, "designer", "ready-for-architect")
         assert commands.cmd_next(task_id, auto=False, config=config) == 0
         self._write(task_dir, 2, "architect", "ready-for-builder", f"deploy: {deploy}\n")
@@ -2749,6 +2758,7 @@ class TestReviewFindingsOnRouting:
         config = {**sqlite_env, "human_gates": self.GATES_OFF}
         task_dir = _make_task_dir_with_brief(settings.TASKS_DIR, "no-flag")
         assert commands.cmd_start("no-flag", auto=False, config=config, deploy_intent=True) == 0
+        give_a_checkout("no-flag", config)
         self._write(task_dir, 1, "designer", "ready-for-architect")
         assert commands.cmd_next("no-flag", auto=False, config=config) == 0
         self._write(task_dir, 2, "architect", "ready-for-builder")
@@ -2765,6 +2775,7 @@ class TestReviewFindingsOnRouting:
         config = {**sqlite_env, "human_gates": self.GATES_OFF}
         task_dir = _make_task_dir_with_brief(settings.TASKS_DIR, "flag-fixed")
         assert commands.cmd_start("flag-fixed", auto=False, config=config, deploy_intent=True) == 0
+        give_a_checkout("flag-fixed", config)
         self._write(task_dir, 1, "designer", "ready-for-architect")
         assert commands.cmd_next("flag-fixed", auto=False, config=config) == 0
         self._write(task_dir, 2, "architect", "ready-for-builder")
@@ -2780,6 +2791,7 @@ class TestReviewFindingsOnRouting:
         config = {**sqlite_env, "human_gates": self.GATES_OFF}
         _make_task_dir_with_brief(settings.TASKS_DIR, "brief-loop")
         assert commands.cmd_start("brief-loop", auto=False, config=config) == 0
+        give_a_checkout("brief-loop", config)
         self._answer(config, "brief-loop", "ready-for-architect")
         assert commands.cmd_next("brief-loop", auto=False, config=config) == 0
         self._answer(config, "brief-loop", "needs-designer")
@@ -2792,6 +2804,7 @@ class TestReviewFindingsOnRouting:
         """Warning 4: there is no pentest agent any more."""
         _make_task_dir_with_brief(settings.TASKS_DIR, "no-pentest")
         assert commands.cmd_start("no-pentest", auto=False, config=sqlite_env) == 0
+        give_a_checkout("no-pentest", sqlite_env)
         with pytest.raises(SystemExit):
             run_relay(sqlite_env, "override", "no-pentest", "pentest")
 

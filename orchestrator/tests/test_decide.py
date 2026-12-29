@@ -4,6 +4,7 @@ the Mac, recorded the same way, and it must never land on a gate that has
 moved on. Also `relay next`'s stop line, and the CLI's new flags.
 """
 
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,14 +48,29 @@ def events(task_id) -> list[dict]:
 def recorded(task_id, config) -> tuple[list[dict], dict]:
     """The ledger's events and the run state, without times (how long a
     step took among them) and without the task's own name, so two tasks
-    walked the same way compare equal."""
+    walked the same way compare equal. A commit, and an event another one
+    points at, is named by its place in this task's own history."""
+    commits: list[str] = []
+    of_this_task = [row[0] for row in settings.get_db_connection().execute(
+        "SELECT id FROM events WHERE task_id=? ORDER BY id", (task_id,))]
+
+    def named(commit: str) -> str:
+        if commit not in commits:
+            commits.append(commit)
+        return f"commit {commits.index(commit) + 1}"
+
     def same_for_any_task(value):
         if isinstance(value, dict):
+            if "run_event" in value:
+                value = {**value, "run_event": value["run_event"] and of_this_task.index(value["run_event"])}
             return {key: same_for_any_task(item) for key, item in value.items()
-                    if key not in ("timestamp", "created", "updated", "task_id", "duration_seconds")}
+                    # A report's hash is of a text that names its own task.
+                    if key not in ("timestamp", "created", "updated", "task_id", "duration_seconds", "report_sha256")}
         if isinstance(value, list):
             return [same_for_any_task(item) for item in value]
-        return value.replace(task_id, "<task>") if isinstance(value, str) else value
+        if isinstance(value, str):
+            return re.sub(r"\b[0-9a-f]{40}\b", lambda found: named(found[0]), value.replace(task_id, "<task>"))
+        return value
     return (same_for_any_task(events(task_id)),
             same_for_any_task(run_state.load_run_state(task_id, config)))
 

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import audit_ledger
 import registry
+import release_record
 import settings
 from printable import printable
 
@@ -126,6 +127,7 @@ def task_by_worktree() -> dict[str, dict] | None:
             "ORDER BY CASE WHEN status IN ('completed', 'abandoned') THEN 0 ELSE 1 END ASC, "
             "updated ASC, task_id ASC"
         ).fetchall()
+        closes = release_record.closes(conn, {row["task_id"]: row["status"] for row in rows})
     except sqlite3.Error:
         return None
     for row in rows:
@@ -140,6 +142,7 @@ def task_by_worktree() -> dict[str, dict] | None:
             "id": row["task_id"],
             "repo": row["repo"],
             "status": row["status"],
+            "status_words": closes[row["task_id"]].short_words,
             "phase": row["current_phase"],
         }
     return mapping
@@ -191,7 +194,7 @@ def worktrees(linked: dict[str, dict] | None | object = _UNSET) -> dict:
             # and unlinked or closed (never repo-wide `prune`).
             cleanup = None
             if (ledger_ok and not is_main and exists and not entry["bare"]
-                    and dirty == 0 and (not task or task["status"] in ("completed", "abandoned"))):
+                    and dirty == 0 and (not task or task["status"] in release_record.CLOSED_STATUSES)):
                 cleanup = f"git -C {shlex.quote(str(repo_path))} worktree remove {shlex.quote(str(wt_path))}"
             items.append({
                 "path": _home_as_tilde(wt_path),

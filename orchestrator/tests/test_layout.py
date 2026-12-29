@@ -15,14 +15,14 @@ import pytest
 ORCHESTRATOR = Path(__file__).resolve().parent.parent
 
 # Lowest layer first. A module may import only from modules before it.
-LAYERS = ["settings", "providers", "live_stream", "registry", "worktrees_view", "doctor", "timing", "sizing", "proto", "run_state", "base_trust", "arbiter", "finding_origin", "routing", "role_context", "practices", "agents",
-          "parallel_gates", "recorded_runs", "risk_record", "owner_notes", "arbiter_record", "read_api", "hub_cli", "board_view",
-          "gate_card", "audit", "commands", "resume", "onboarding", "dashboard_view", "dashboard_actions", "dashboard_server", "relay"]
+LAYERS = ["settings", "release_record", "providers", "live_stream", "registry", "worktrees_view", "timing", "sizing", "proto", "run_state", "base_trust", "doctor", "arbiter", "finding_origin", "routing", "role_context", "practices", "agents",
+          "parallel_gates", "recorded_runs", "door", "risk_record", "owner_notes", "arbiter_record", "read_api", "hub_cli", "board_view",
+          "gate_card", "receipt", "audit", "commands", "resume", "onboarding", "dashboard_view", "dashboard_actions", "dashboard_server", "relay"]
 # These load without any of the layered modules.
 STANDALONE = ["db", "migrate_legacy", "evidence", "project_profile", "awake", "markdown_blocks", "printable",
-              "scratch_checkout", "seen_to_fail", "test_harness",
+              "scratch_checkout", "seen_to_fail", "session_seen", "summary_counts", "test_harness",
               "report_reader", "bounded_yaml", "risk_hint", "install_layout", "running", "install",
-              "read_only_ledger", "audit_ledger", "receipt", "version", "task_lock", "stop_signals", "demo", "demo_role", "demo_scenarios"]
+              "read_only_ledger", "audit_ledger", "version", "task_lock", "stop_signals", "demo", "demo_role", "demo_scenarios"]
 
 # Replaced at run time by tests, or rebound with `global`. A by-value copy
 # (`from settings import TASKS_DIR`) would never see the replacement.

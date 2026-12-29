@@ -144,7 +144,7 @@ The owner reads your report on Relay's board, which lifts two things out of it a
 
 Example: `Summary for the owner: Security found 7 gaps. None is live.`
 
-**Rated findings.** A section headed `## Rated findings` holding one table row per finding, or the single line `None.` when there are none:
+**Rated findings.** A section headed `## Rated findings` holding one table row per finding, or the single line `None.` when there are none. Write one of the two: Relay does not take an empty or missing section as clean, and asks you again:
 
 | # | Severity | Origin | Finding | Place |
 | --- | --- | --- | --- | --- |

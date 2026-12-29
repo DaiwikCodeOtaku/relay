@@ -18,6 +18,7 @@ import install_layout
 import relay
 import settings
 from doctor import Severity
+from tests.git_fixtures import commit_all, write_profile
 
 VERSION = "20260101T000000Z-0123456789ab"
 
@@ -40,7 +41,9 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: owner)
 
     repo = tmp_path / "repo"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    write_profile(repo, "make test", "test_report: out.xml\n")
+    commit_all(repo, "start")
     (relay_home / "registry.yaml").write_text(f"repos:\n  app: {repo}\n")
     (relay_home / "config.yaml").write_text("persistence_backend: sqlite\n")
 

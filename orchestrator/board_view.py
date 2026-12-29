@@ -16,6 +16,7 @@ import re
 from datetime import datetime, timezone
 
 import agents
+import release_record
 import report_reader
 import risk_hint
 import risk_record
@@ -26,7 +27,7 @@ from read_api import GATE_READY, GATE_TIME_LIMIT, GATE_WAITING_ON_AGENT, GATE_WA
 from routing import (
     GATE_APPROVAL, GATE_ARBITER_ESCALATION, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE,
     GATE_BLOCKED, GATE_DEPLOY_APPROVAL, GATE_DEPLOY_FLAG_MISSING,
-    GATE_APPROVAL_OUTDATED, GATE_FIX_ROUNDS, GATE_OWNER_DECISION, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED,
+    GATE_APPROVAL_OUTDATED, GATE_FIX_ROUNDS, GATE_NOT_VERIFIED, GATE_REPORT_UNCLEAR, GATE_OWNER_DECISION, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED,
 )
 # The safe report readers live in run_state, below read_api, which reads
 # the same files to route; they are named here as they always were.
@@ -60,6 +61,8 @@ _ROW_LINE_BY_KIND = {
     GATE_ARBITER_UNREADABLE: "Relay could not act on the Arbiter",
     GATE_RISK_UNANSWERED: "Reviewer did not answer the risk hint",
     GATE_APPROVAL_OUTDATED: "New commits since your approval",
+    GATE_NOT_VERIFIED: "Cannot close as verified",
+    GATE_REPORT_UNCLEAR: "A report does not say what it found",
 }
 
 # What the owner is being asked, by gate kind. {next} is the next phase
@@ -83,6 +86,10 @@ _ASK_BY_KIND = {
                           "send it back, or re-size it with relay resize.",
     GATE_APPROVAL_OUTDATED: "The code changed after you approved it. Look at the new commits, then approve "
                             "the commit the checkout holds now, or send it back.",
+    GATE_NOT_VERIFIED: "Relay cannot prove this work on its final commit. Put right what is missing and run relay "
+                       "next, send it back, or close it as not verified.",
+    GATE_REPORT_UNCLEAR: "Relay does not take this report as an answer. Ask {next} again, send the work back, or "
+                         "close it as not verified.",
 }
 # Ahead of the ask at a retry-limit stop on a task the Arbiter has ruled on.
 LAST_RULED = "The Arbiter last ruled (step {step}): {decision}."
@@ -240,9 +247,19 @@ def row_line(row: dict, now: datetime) -> str:
         return f"{role}, since {since['short']}" if since else f"{role}, start time not recorded"
     if row["gate_state"] == GATE_READY:
         return f"{role} finished: {_verdict_mid_sentence(latest.get('verdict'))}"
-    closed = "Abandoned" if row["status"] == "abandoned" else "Done"
+    closed = _closed_word(row)
     updated = _when(row["updated"], now)
     return f"{closed} {updated['short']}" if updated else f"{closed}, date not recorded"
+
+
+def _closed_word(task: dict) -> str:
+    """How a closed task was closed. What the owner closed without proof, or
+    what has no record of its proof, never reads as plainly done."""
+    if task["status"] == release_record.CLOSED_UNVERIFIED:
+        return "Closed, not verified,"
+    if task["status"] == "abandoned":
+        return "Abandoned"
+    return "Done" if task.get("verified") else "Done (verification unknown)"
 
 
 def _too_large(name: str) -> str:
@@ -352,6 +369,8 @@ _QUESTIONS = {
     GATE_ARBITER_UNREADABLE: "Relay could not act on the Arbiter's report. What should happen next?",
     GATE_RISK_UNANSWERED: "Is this change risky? The Reviewer did not say.",
     GATE_APPROVAL_OUTDATED: "The code changed after you approved it. Approve the new commit?",
+    GATE_NOT_VERIFIED: "Relay cannot prove this work. What should happen next?",
+    GATE_REPORT_UNCLEAR: "The {role}'s report does not say clearly what it found. Ask again?",
 }
 
 
@@ -369,7 +388,7 @@ def _not_waiting_sentence(status: dict, now: datetime) -> str:
                  else f"Relay moves on to {_next_phase_title(gate['next_phase'])}")
         return (f"{role} finished: {_verdict_mid_sentence(latest.get('verdict'))}. "
                 f"{moves} the next time it is run. Nothing for you to decide.")
-    closed = "Abandoned" if task["status"] == "abandoned" else "Done"
+    closed = _closed_word(task)
     updated = _parsed(task["updated"], now)
     if updated is None:
         return f"{closed}. The date was not recorded."
@@ -561,7 +580,7 @@ def _view(status: dict, gate_read: dict | None, now: datetime) -> dict:
     if gate["state"] != GATE_WAITING_ON_OWNER:
         return {"waiting": False, "headline": _not_waiting_sentence(status, now),
                 "ask": None, "capped": None, "findings": None, "relay_warning": None,
-                "arbiter_lines": []}
+                "arbiter_lines": [], "close_lines": _close_lines(status)}
     if gate["kind"] == GATE_TIME_LIMIT:
         return _time_limit_view(status)
     ruling = gate.get("arbiter")
@@ -577,6 +596,16 @@ def _view(status: dict, gate_read: dict | None, now: datetime) -> dict:
             "arbiter_lines": _arbiter_lines(ruling),
             "sizing_lines": _sizing_lines(status),
             "findings": findings}
+
+
+def _close_lines(status: dict) -> list[str]:
+    """Why a closed task has no proof, or what was moved past to close it."""
+    close = status.get("close") or {}
+    if status["task"]["status"] == release_record.CLOSED_UNVERIFIED:
+        return ([f"Why: {close.get('reason') or 'the reason could not be read'}"]
+                + [f"Missing: {line}" for line in close.get("missing") or []])
+    return [f"Moved past: {finding.get('phase')}, {finding.get('severity')}: {finding.get('text')}"
+            for finding in close.get("moved_past") or [] if isinstance(finding, dict)]
 
 
 # The most paths of one category the card shows at the unanswered gate.

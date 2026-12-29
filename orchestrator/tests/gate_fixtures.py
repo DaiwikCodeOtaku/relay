@@ -74,8 +74,8 @@ TAIL = ["move-to", "abort", "note"]
 
 
 GATES = {   # each gate kind: how to walk there, and the choice names its card offers
-    "approval": (at_approval, ["approve", "send-back"] + TAIL),
-    "approval to done": (at_accept_close, ["accept-close", "send-back"] + TAIL),
+    "approval": (at_approval, ["approve", "accept-and-log", "send-back"] + TAIL),
+    "approval to done": (at_accept_close, ["accept-close", "accept-and-log", "send-back"] + TAIL),
     "deploy_approval": (at_deploy, ["deploy-done"] + TAIL),
     "deploy_flag_missing": (at_deploy_flag_missing, TAIL),
     "owner_decision": (at_owner_decision, ["send-back"] + TAIL),

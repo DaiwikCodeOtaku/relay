@@ -25,7 +25,28 @@ Each approval carries one of two labels in `relay status --json` and on the dash
 - `agent_session`: the command ran inside an agent's session (Claude Code and Codex set a variable Relay reads). It is shown as the agent's. An `override` recorded this way moves the task and does not count as an approval at `relay finalize` or `relay deploy`; a `relay approve` recorded this way still does, with the session named beside it.
 - `unverified`: anything else. It is not evidence that a person made it. A program running as you, with that variable removed, looks the same.
 
-There is no `verified` label, because Relay does not verify anyone.
+No approval is ever labelled verified, because Relay does not verify who made it.
+
+## What only you can do
+
+Five things are refused in an agent's session: accepting a high finding, closing a task without proof, aborting a task, accepting tests the task changed, and making a task less risky. An agent can still make a task more risky, approve, send back, accept a warning, and close a task that has its proof.
+
+Relay looks at three things, the same on Linux and macOS: the variables agent tools set, the programs above the command, and whether there is a terminal. A terminal, tmux, an SSH login, `ssh -t` and your own dashboard all work, with no desktop needed. A scheduled job and a one-line `ssh host relay ...` are refused. If Relay cannot look, it refuses. What it saw is recorded; it never records that "the owner did this".
+
+**What the check cannot stop**
+
+| Someone | Does it show? |
+| --- | --- |
+| Removes the variable an agent's tool sets | Refused: the program above is still seen |
+| Closes without proof by any trick | Always shown as "closed, not verified" |
+| Sets the task's status directly in the database | Shown as "verification unknown" |
+| Edits or deletes events | `relay verify-chain` finds it, unless the whole chain was rebuilt |
+| Runs detached with a terminal of its own, types into your terminal, or uses your dashboard's key | **No.** It looks like you |
+| Forges events, edits Relay's code, writes a false review, or weakens the tests | **No** |
+
+## What "completed" means
+
+Relay's own tests passed on the exact final commit, and every review the task needs judged that commit and said what it found. It does not mean the tests are good or the reviews are right. The commit is the branch's: a squash merge makes a new one, which Relay has not tested.
 
 ## The ledger
 

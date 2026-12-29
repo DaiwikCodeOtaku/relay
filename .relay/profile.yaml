@@ -2,9 +2,10 @@
 schema_version: 1
 platforms: [cli]
 
-# Commands run from the repo root.
+# Commands run from the repo root. `-n 4` needs pytest-xdist (CONTRIBUTING.md): in
+# one process the suite takes longer than Relay's default limit for a test run.
 commands:
-  test: cd orchestrator && python3 -m pytest tests/ ../tools/tests -q --junitxml=../test-results/junit.xml
+  test: cd orchestrator && python3 -m pytest tests/ ../tools/tests -q -n 4 --junitxml=../test-results/junit.xml
 
 # The JUnit file the test command writes; Relay reads the counts from it.
 test_report: test-results/junit.xml

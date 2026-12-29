@@ -562,6 +562,12 @@ def import_task(conn: sqlite3.Connection, task_id: str, task_dir: Path,
             f"{db._valid_phases + ['done']})"
         )
 
+    closed_unverified = run_yaml.get(db.UNVERIFIED_KEY) if ry_status == "abandoned" else None
+    if closed_unverified is not None and final_status != "abandoned":
+        raise db.InvalidTransition(
+            f"cannot import '{task_id}' as {final_status}: the owner closed it without proof, and such a task "
+            f"stays closed")
+
     # Step verdicts get the same treatment, as the live path
     # (db.record_verdict) gives them. A task with an invalid step verdict and
     # no decision addressing it fails here, before anything is written,
@@ -708,6 +714,12 @@ def import_task(conn: sqlite3.Connection, task_id: str, task_dir: Path,
 
         _import_historical_events(conn, task_id, run_yaml, step_artifacts)
         _import_nonstandard_fields(conn, task_id, run_yaml)
+        if closed_unverified is not None:
+            # As text where run.yaml holds a value JSON has no type for (a date).
+            kept = json.loads(json.dumps(closed_unverified, default=str))
+            record = kept if isinstance(kept, dict) else {}
+            db.keep_closed_unverified(conn, task_id, {**record, "restored_from": "run.yaml"},
+                                      phase=final_phase, when=task_updated)
 
     return result
 

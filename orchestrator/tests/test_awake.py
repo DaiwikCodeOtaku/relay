@@ -163,7 +163,7 @@ class TestRelayHoldsAndReleases:
         task_at("stop", config, [])
         assert commands.cmd_abort("stop", config) == 0
         task_at("close", config, [])
-        assert commands.cmd_override("close", "done", config) == 0
+        assert commands.cmd_override("close", "done", config, note="It can wait.", unverified=True) == 0
         assert released == [settings.TASKS_DIR / "stop", settings.TASKS_DIR / "close"]
 
 

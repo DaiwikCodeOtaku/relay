@@ -1,10 +1,43 @@
 # Changelog
 
+## Unreleased
+
+Fixes the known issue in 0.4.0 ([#7](https://github.com/netdevjamie/relay/issues/7)): a task could be marked completed without passing tests on its final code, or with a problem still listed in a report.
+
+### Changed
+
+- **"Completed" needs proof.** Relay's own tests passed on the exact final commit, and every review the task needs judged that commit. Going into Ops needs the same. Relay runs the tests, and asks a role again, when a later commit has not been seen.
+- **A clean exit is not a pass by itself.** Relay needs to see that tests ran. It reads your JUnit report, or the summary of the common test tools. Otherwise the run is `not_counted`.
+- **A review must say what it found:** a readable table, or `None.`. One that says neither, or approves while listing a high, is not taken as clean.
+- **Only you can accept a high finding**, from the Reviewer, Tester or Security. The Arbiter and an agent's session cannot.
+- **Only you can make a task less risky.** An agent can still make it more risky.
+- **Only you can abort a task.** An agent's session is refused, and so is a command with no terminal, such as a scheduled job.
+- A test run never writes over the log of an earlier one.
+- `relay start` refuses a repo it does not know, and warns once when the task cannot finish as verified.
+- The JSON is version 6 (`docs/json-api.md`).
+
+### Added
+
+- `relay override <task> done --unverified --note "..."`: you can close a task without proof. It shows as "closed, not verified" everywhere, never opens Ops, and cannot be reopened.
+- `accept-tests`, `ask-again` and `close-unverified` on a card, and `relay abort --note`.
+- `relay register` drafts a profile, as `relay init` does.
+- `relay doctor` says which projects have no test command, or one Relay may not be able to count.
+
+### Upgrading
+
+- Stop running tasks and dashboards first, then start them again. Old ones keep the old rules until they end.
+- Nothing moves by itself. Open tasks run their tests once more, and a review repeats only if it was not of the final commit or did not say what it found.
+- Changed tests you accepted before are asked about again at the close.
+- Tasks closed before this read "verification unknown".
+- A task with no recorded sizing, such as an imported one, counts as risky until you re-size it.
+- Tasks on the files backend can only finish as "closed, not verified".
+- While a task is closed without proof, `relay rollback` refuses 0.2.0 and older. Do not run those versions directly. A ledger rebuilt by an older version loses the lock on such a task, so keep a backup of the ledger.
+
 ## 0.4.0
 
 ### Known issue
 
-- A task can be marked completed without passing tests on its final code, or with a problem still listed in its test or security report. Run your tests yourself before you merge or release. See [#7](https://github.com/netdevjamie/relay/issues/7).
+- A task can be marked completed without passing tests on its final code, or with a problem still listed in its test or security report. Fixed in 0.5.0. See [#7](https://github.com/netdevjamie/relay/issues/7).
 
 ### Added
 

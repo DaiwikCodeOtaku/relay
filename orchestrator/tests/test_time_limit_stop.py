@@ -32,6 +32,14 @@ from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
 )
 
 T = "stopped"
+
+
+@pytest.fixture(autouse=True)
+def one_role_at_a_time(config):  # noqa: F811
+    """With a checkout, --auto would run Security beside the Reviewer."""
+    config["parallel_gates"] = False
+
+
 LIMIT = 7200
 RAN = 7300
 STOP_LINE = ("The {role} role ran past its 120-minute limit and was stopped. "
@@ -159,7 +167,7 @@ def test_waiting_card_status_and_json_show_the_stop(config, monkeypatch, capsys,
     assert names == ["start-again", "move-to", "abort", "note"]
 
     status = read_api.status_payload(T, config)
-    assert status["schema_version"] == 5
+    assert status["schema_version"] == 6
     gate = status["gate"]
     assert (gate["state"], gate["kind"], gate["next_phase"]) == (
         "waiting_on_owner", "time_limit", "reviewer")

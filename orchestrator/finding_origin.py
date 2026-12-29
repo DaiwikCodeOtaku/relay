@@ -146,6 +146,78 @@ def _verdict_without_pre_existing(phase: str, findings: list[dict]) -> str | Non
 
 
 # ---------------------------------------------------------------------------
+# Whether a passing report says plainly what it found
+# ---------------------------------------------------------------------------
+
+NOT_STATED = ("The {role}'s report does not state its findings: {why}. Relay does not take that as \"no findings\"")
+CONTRADICTED = "The {role} said \"{verdict}\" but listed a {severity} finding: {finding}. Relay will not choose between them"
+NOTHING_LISTED = "The {role} said \"{verdict}\" but listed no finding. Relay will not choose between them"
+NO_HIGH_LISTED = "The {role} said \"{verdict}\" but listed no high finding"
+NO_REPORT = "The {role}'s report could not be read, so Relay cannot tell what it found"
+
+
+def report_problem(phase: str, verdict: str, text: str | None) -> str | None:
+    """Why a Reviewer's, Tester's or Security's passing report cannot be
+    acted on, in a sentence with no trailing period, or None when it can:
+    its findings are stated in full and do not contradict its verdict. A
+    report that sends the work back is never held up here."""
+    if verdict != arbiter.CLEAN_PASS.get(phase) and (phase, verdict) not in arbiter.WARNING_VERDICTS:
+        return None
+    role = phase.capitalize()
+    if text is None:
+        return NO_REPORT.format(role=role)
+    report = report_reader.read_report(text)
+    if report["not_stated"]:
+        return NOT_STATED.format(role=role, why=report["not_stated"])
+    against = _finding_against(phase, verdict, report["findings"])
+    if against:
+        return CONTRADICTED.format(role=role, verdict=verdict, severity=against["severity"],
+                                   finding=against["statement"].rstrip("."))
+    if (phase, verdict) in arbiter.WARNING_VERDICTS and not report["findings"] and not (
+            phase == "security" and report["capped_declared"]):
+        return NOTHING_LISTED.format(role=role, verdict=verdict)
+    return None
+
+
+def unsupported_high(phase: str, verdict: str | None, text: str | None) -> str | None:
+    """Why a report that sends the work back is still no review a close can
+    rest on: it does not state the high its verdict says it found. None when
+    it does, and for any other verdict."""
+    if (phase, verdict) not in arbiter.HIGH_VERDICTS:
+        return None
+    role = phase.capitalize()
+    if text is None:
+        return NO_REPORT.format(role=role)
+    report = report_reader.read_report(text)
+    if report["not_stated"]:
+        return NOT_STATED.format(role=role, why=report["not_stated"])
+    if not any(finding["severity"] == "high" for finding in report["findings"]):
+        return NO_HIGH_LISTED.format(role=role, verdict=verdict)
+    return None
+
+
+def _finding_against(phase: str, verdict: str, findings: list[dict]) -> dict | None:
+    """The finding this verdict cannot stand beside: one the role did not
+    tag as already on the base, too high for the verdict; or, under Security's
+    `secure`, any high at all."""
+    too_high = ("high", "medium") if verdict == arbiter.CLEAN_PASS[phase] else ("high",)
+    for finding in findings:
+        already_there = finding.get("origin") == report_reader.ORIGIN_PRE_EXISTING
+        if finding["severity"] in too_high and (not already_there
+                                                or (verdict == "secure" and finding["severity"] == "high")):
+            return finding
+    return None
+
+
+def problem_with_step(task_id: str, phase: str, verdict: str, artifact_name: str | None) -> str | None:
+    """report_problem for the report file of a task's step."""
+    if phase not in arbiter.CLEAN_PASS or not artifact_name:
+        return None
+    text, _too_large = read_report_file(settings.TASKS_DIR / task_id, artifact_name)
+    return report_problem(phase, verdict, text)
+
+
+# ---------------------------------------------------------------------------
 # A task's step: read once, recorded once
 # ---------------------------------------------------------------------------
 

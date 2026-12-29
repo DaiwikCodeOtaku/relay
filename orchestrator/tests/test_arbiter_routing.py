@@ -30,6 +30,7 @@ from tests.arbiter_fixtures import (
     runs_recorded_as, stand_at_the_gate,
 )
 from tests.role_launch_fixtures import agent_name_in, claude_calls, record_commands
+from tests.git_fixtures import give_a_checkout
 from tests.rounds_fixtures import (
     HIGH, TO_EACH_RATING_ROLE, automatic_rounds, builder_finishes, next_, report_a_high,
     reviewer_asks_for_changes, send_back_at_the_gate,
@@ -84,6 +85,27 @@ def at_the_arbiter_at_a_warning(task_id, config, phase="reviewer", walk=UP_TO_RE
 def rule(task_id, config, verdict, **fields) -> None:
     finish_arbiter(task_id, config, verdict, **fields)
     next_(task_id, config)
+
+
+def the_owner_accepts_the_high(task_id, config, to) -> None:
+    """A move-on past a high stops for the owner, who alone may accept it."""
+    gate = gate_of(task_id, config)
+    assert (gate["kind"], gate["next_phase"]) == ("arbiter_needs_owner", to)
+    step = latest_step(task_id, config)["step"]
+    assert commands.cmd_decide(task_id, "accept-and-log", step, "arbiter_needs_owner", None, None, config) == 0
+
+
+def at_the_arbiter_with_every_review_in(task_id, config, monkeypatch, tester_run) -> None:
+    """Every role has passed this commit, and a second Tester report on it
+    has concerns: nothing but the owner's choice is left before a close.
+    `tester_run` is laid over Relay's run at that report."""
+    deploying = [(verdict, extra.replace("deploy: no", "deploy: yes")) for verdict, extra in UP_TO_REVIEW]
+    task_at(task_id, config, deploying + [("approved", ""), ("pass", ""), ("secure", "")])
+    assert commands.cmd_override(task_id, "tester", config) == 0
+    runs_recorded_as(monkeypatch, at_the_tester=tester_run)
+    finish_step(task_id, config, "pass_with_concerns")
+    next_(task_id, config)
+    assert latest_step(task_id, config)["phase"] == "arbiter"
 
 
 def recommended_on_the_card(task_id, config):
@@ -188,19 +210,21 @@ class TestTheLoopCalls:
             self, config):
         at_the_arbiter_after_two_loops("t", config)
         rule("t", config, "move-on")
+        the_owner_accepts_the_high("t", config, "tester")
         status = status_of("t", config)
         assert status["latest_step"]["phase"] == "tester"
         assert [(item["kind"], item["text"], item["source"]) for item in status["follow_ups"]] == [
-            ("follow_up", "Reword the board line.", "arbiter"),
-            ("known_flaw", "The legacy reader is slow.", "arbiter")]
+            ("follow_up", "Reword the board line.", "owner"),
+            ("known_flaw", "The legacy reader is slow.", "owner")]
         (ruled,) = events_of("t", db.EVENT_ARBITER_RULED)
-        assert (ruled["verdict"], ruled["payload"]["routed"]) == ("move-on", True)
-        assert events_of("t", db.EVENT_APPROVAL) == []
+        assert (ruled["verdict"], ruled["payload"]["routed"]) == ("move-on", False)  # it waited for the owner
+        assert len(events_of("t", db.EVENT_APPROVAL)) == 1   # the owner's, not the Arbiter's
 
     def test_security_after_a_move_on_past_a_tester_fail_closes_and_never_reruns_the_tester(
             self, config):
         at_the_arbiter_after_two_loops("t", config, "tester")
         rule("t", config, "move-on")
+        the_owner_accepts_the_high("t", config, "security")
         assert latest_step("t", config)["phase"] == "security"
         finish_step("t", config, "secure")
         next_("t", config)
@@ -217,6 +241,7 @@ class TestTheLoopCalls:
             builder_finishes("t", config)
         report_a_high("t", config, "tester")
         rule("t", config, "move-on")
+        the_owner_accepts_the_high("t", config, "security")
         finish_step("t", config, "secure")
         next_("t", config)
         assert phases("t", config)[-4:] == ["tester", "arbiter", "security", "ops"]
@@ -284,7 +309,7 @@ class TestTheWarningCalls:
 # What Relay's run looked like, laid over a passing run by runs_recorded_as.
 A_COMMAND_THE_BASE_DOES_NOT_HAVE = {"command": "make other-test", "command_differs_from_base": True,
                                     "base_command": "make test"}
-FAILED = {"outcome": "failed", "exit_code": 1, "commit": "bad"}
+FAILED = {"outcome": "failed", "exit_code": 1}
 # evidence-hardening's harness_unchecked: the run could not check the harness files.
 UNCHECKED_HARNESS = {"harness_unchecked": "the fork point with the base was not found"}
 CHANGED_HARNESS = {"harness_changed": ["runner.py"], "harness_digest": "d1"}
@@ -344,7 +369,9 @@ class TestTheBackstops:
         rule("t", config, "move-on")
         gate = gate_of("t", config)
         assert gate["kind"] == "arbiter_needs_owner"
-        assert gate["arbiter"]["needs_owner_because"] == ["Relay's latest test run did not pass"]
+        assert gate["arbiter"]["needs_owner_because"] == [
+            "Relay's latest test run did not pass",
+            "the Reviewer's report holds a high, which only you can accept"]
         assert gate["next_phase"] == "tester"
 
     def test_accepting_a_security_findings_on_a_deploy_task_needs_the_owner_before_ops(self, config):
@@ -366,6 +393,7 @@ class TestTheBackstops:
         task_dir.mkdir(parents=True)
         (task_dir / "brief.md").write_text(brief)
         assert commands.cmd_start("t", auto=False, config=config) == 0
+        give_a_checkout("t", config)
         first = latest_step("t", config)["phase"]
         walk = UP_TO_REVIEW if first == "designer" else UP_TO_REVIEW[1:]
         for verdict, extra in walk + [(verdict, "") for verdict in TO_EACH_RATING_ROLE[phase]]:
@@ -655,8 +683,7 @@ class TestAnEscalationCarriesRelaysWarnings:
         not check the harness. The escalation's close carries Relay's
         confirmation reason, is not recommended, and `relay next` prints the
         harness lines; closing after that records the acceptance."""
-        runs_recorded_as(monkeypatch, at_the_tester=UNCHECKED_HARNESS)
-        at_the_arbiter_at_a_warning("u", config, "tester")
+        at_the_arbiter_with_every_review_in("u", config, monkeypatch, UNCHECKED_HARNESS)
         capsys.readouterr()
         rule("u", config, "escalate", **CLOSE_PAST_A_HIGH)
         next_says = capsys.readouterr().out
@@ -706,8 +733,7 @@ class TestAnEscalationCarriesRelaysWarnings:
         """Tester round 5: fewer tests run, a changed command alone, and every
         flag at once are named like a changed harness, and the close records
         an acceptance that covers the run, so it does not ask again."""
-        runs_recorded_as(monkeypatch, at_the_tester=flags)
-        at_the_arbiter_at_a_warning("f", config, "tester")
+        at_the_arbiter_with_every_review_in("f", config, monkeypatch, flags)
         rule("f", config, "escalate", reason="Look.", question="Close?",
              choices=[{"says": "Close.", "does": "move-to done"},
                       {"says": "Another round.", "does": "send-back"}], recommended=1)
@@ -732,8 +758,7 @@ class TestAnEscalationCarriesRelaysWarnings:
         """Tester round 5: each phase a choice can move to. Only a move past
         the Tester's report names the changed harness, loses the
         recommendation and records an acceptance when taken."""
-        runs_recorded_as(monkeypatch, at_the_tester=CHANGED_HARNESS)
-        at_the_arbiter_at_a_warning("m", config, "tester")
+        at_the_arbiter_with_every_review_in("m", config, monkeypatch, CHANGED_HARNESS)
         rule("m", config, "escalate", reason="Look.", question="Which?",
              choices=[{"says": "Go.", "does": f"move-to {to}"},
                       {"says": "Another round.", "does": "send-back"}], recommended=1)
@@ -764,7 +789,8 @@ class TestAnEscalationCarriesRelaysWarnings:
                       {"says": "Another round.", "does": "send-back"}], recommended=1)
         assert gate_of("o", config)["arbiter"]["needs_owner_because"][0].startswith(named)
         capsys.readouterr()
-        assert commands.cmd_override("o", to, config) == 0
+        # Nothing accepted the run, so it proves nothing: no close and no Ops from here.
+        assert commands.cmd_override("o", to, config) == (1 if to in ("done", "ops") else 0)
         assert "Accepted" not in capsys.readouterr().out
         assert events_of("o", "test_command_accepted") == []
 
@@ -1130,6 +1156,7 @@ def test_a_second_call_is_routed_with_its_own_ruling(config):
     reviewer_asks_for_changes("t", config)
     assert latest_step("t", config)["phase"] == "arbiter"
     rule("t", config, "move-on")
+    the_owner_accepts_the_high("t", config, "tester")
     assert latest_step("t", config)["phase"] == "tester"
     assert [event["verdict"] for event in events_of("t", db.EVENT_ARBITER_RULED)] == [
         "targeted-round", "move-on"]

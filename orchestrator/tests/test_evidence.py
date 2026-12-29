@@ -6,6 +6,7 @@ uncommitted work sends the task back to the Builder.
 """
 
 import os
+import re
 import sys
 import time
 import unicodedata
@@ -31,7 +32,7 @@ from tests.hostile_yaml import (  # noqa: F401  (nothing_composed is a fixture)
 )
 from tests.git_fixtures import build_in, commit_all, commit_of, git, repo, write_profile  # noqa: F401  (repo is a fixture)
 from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
-    UP_TO_BUILD, UP_TO_REVIEW, config, current, events_of_type, finish_step, task_at, task_in_repo,
+    UP_TO_BUILD, UP_TO_REVIEW, _started, config, current, events_of_type, finish_step, task_at, task_in_repo,
 )
 
 # The keys every recorded run has had, in the order they are stored.
@@ -41,8 +42,11 @@ FIRST_RUN_KEYS = ["outcome", "reason", "commit", "command", "test_report", "comm
 LATER_RUN_KEYS = ["tests_run", "counts_unchecked", "harness_changed", "harness_digest",
                   "previous_tests_run", "base_commit", "base_tests_run", "base_count_unknown",
                   "tests_drop", "clean_checkout", "ignored_present", "seen_to_fail", "base_log",
-                  "seen_to_fail_log", "harness_unchecked"]
+                  "seen_to_fail_log", "harness_unchecked", "counts_source", "rules"]
 RUN_KEYS = set(FIRST_RUN_KEYS) | set(LATER_RUN_KEYS)
+
+# Another passing command than the base's, whose count Relay can read.
+COUNTED = "echo 2 passed in 0.1s"
 
 JUNIT = ('<testsuites><testsuite tests="5" failures="1" errors="0" skipped="2"/>'
          '<testsuite tests="3" failures="0" errors="1" skipped="0"/></testsuites>')
@@ -81,10 +85,10 @@ class TestRunTests:
     def test_passing_run_records_commit_command_and_log(self, repo, tmp_path):
         run = evidence.run_tests(repo, tmp_path / "log.txt")
         assert set(run.to_record()) == RUN_KEYS
-        assert (run.outcome, run.exit_code, run.command) == ("passed", 0, "echo all good")
+        assert (run.outcome, run.exit_code, run.command) == ("passed", 0, "echo 1 passed in 0.1s")
         assert run.commit == git(repo, "rev-parse", "HEAD")
-        assert run.counts is None
-        assert (tmp_path / "log.txt").read_text() == "all good\n"
+        assert (run.counts, run.counts_source) == ({"tests": 1, "failures": 0, "errors": 0, "skipped": 0}, "output")
+        assert (tmp_path / "log.txt").read_text() == "1 passed in 0.1s\n"
 
     def test_failing_run_keeps_the_exit_code_and_output(self, repo, tmp_path):
         write_profile(repo, "echo boom; exit 3")
@@ -139,7 +143,7 @@ class TestRunTests:
     def test_a_changed_test_command_is_flagged(self, repo, tmp_path):
         assert evidence.run_tests(repo, tmp_path / "log.txt", base_commit=commit_of(repo)).command_differs_from_base is False
         git(repo, "checkout", "-q", "-b", "relay/task")
-        write_profile(repo, "true")
+        write_profile(repo, COUNTED)
         commit_all(repo)
         run = evidence.run_tests(repo, tmp_path / "log.txt", base_commit=commit_of(repo))
         assert run.command_differs_from_base is True
@@ -147,7 +151,7 @@ class TestRunTests:
 
     def test_a_changed_report_path_or_a_base_without_a_profile_is_flagged_too(self, repo, tmp_path):
         git(repo, "checkout", "-q", "-b", "relay/task")
-        write_profile(repo, "echo all good", "test_report: reports/junit.xml\n")
+        write_profile(repo, "echo 1 passed in 0.1s", "test_report: reports/junit.xml\n")
         commit_all(repo)
         assert evidence.run_tests(repo, tmp_path / "log.txt", base_commit=commit_of(repo)).command_differs_from_base is True
         assert evidence.run_tests(repo, tmp_path / "log.txt",
@@ -183,7 +187,7 @@ class TestRunTests:
         (repo / ".relay" / "profile.yaml").write_text("schema_version: 1\ncomands: {}\n")
         commit_all(repo)
         broken = evidence.run_tests(repo, tmp_path / "log.txt", base_commit=commit_of(repo))
-        assert (broken.outcome, broken.base_command) == ("profile_broken", "echo all good")
+        assert (broken.outcome, broken.base_command) == ("profile_broken", "echo 1 passed in 0.1s")
         assert "profile with errors" in broken.reason
         git(repo, "rm", "-q", ".relay/profile.yaml")
         commit_all(repo)
@@ -201,7 +205,7 @@ class TestRunTests:
         commit_all(repo)
         git(repo, "checkout", "-q", "relay/task")
         run = evidence.run_tests(repo, tmp_path / "log.txt", base_commit=commit_of(repo))
-        assert (run.command_differs_from_base, run.base_command) == (False, "echo all good")
+        assert (run.command_differs_from_base, run.base_command) == (False, "echo 1 passed in 0.1s")
 
     @pytest.mark.parametrize("hostile, reason", list(zip([SECURITYS_MERGE_KEYS, *BAD_VALUES], [
         "it holds a YAML anchor, alias or merge key (&name, *name or an unquoted <<).",
@@ -215,10 +219,10 @@ class TestRunTests:
         """Security's findings 1 and 2 (24-security.md) in the reader of the
         profile at the task's base. With no base command the branch's is
         flagged as not the base's, for the owner to confirm."""
-        write_profile(repo, "echo all good", hostile)
+        write_profile(repo, "echo 1 passed in 0.1s", hostile)
         commit_all(repo, "a base profile Relay does not read")
         git(repo, "checkout", "-q", "-b", "relay/task")
-        write_profile(repo, "echo all good")
+        write_profile(repo, "echo 1 passed in 0.1s")
         commit_all(repo)
         started = time.monotonic()
         assert evidence.base_profile(repo, commit_of(repo)) == (None, reason)
@@ -230,12 +234,12 @@ class TestRunTests:
         """Found in fix round 11's own-round check: git's answer was decoded
         as UTF-8 with no room for other bytes, and the error ended the run."""
         (repo / ".relay" / "profile.yaml").write_bytes(
-            b'schema_version: 1\ncommands:\n  test: "echo all good"\n# \xff\n')
+            b'schema_version: 1\ncommands:\n  test: "echo 1 passed in 0.1s"\n# \xff\n')
         commit_all(repo, "a base profile that is not UTF-8")
         assert evidence.base_profile(repo, commit_of(repo)) == (None, "it is not UTF-8.")
 
     def test_a_base_profile_over_the_size_limit_is_never_shown_or_parsed(self, repo, monkeypatch):
-        write_profile(repo, "echo all good", "#" + "x" * project_profile.MAX_PROFILE_BYTES + "\n")
+        write_profile(repo, "echo 1 passed in 0.1s", "#" + "x" * project_profile.MAX_PROFILE_BYTES + "\n")
         commit_all(repo, "a base profile over the limit")
         asked, parsed = [], []
         real_git = evidence._git
@@ -320,7 +324,7 @@ class TestRelayNextRunsTheTests:
         assert [(event["phase"], event["step"]) for event in stored] == [("builder", 3)]
         assert set(stored[0]["payload"]) == RUN_KEYS
         assert runs[0]["commit"] == git(repo, "rev-parse", "HEAD")
-        assert (settings.TASKS_DIR / "green" / "03-test-run.log").read_text() == "all good\n"
+        assert (settings.TASKS_DIR / "green" / "03-test-run.log").read_text() == "1 passed in 0.1s\n"
         assert "Relay's recorded test run: Tests passed at" in out
 
     def test_failing_tests_send_the_builder_back_with_the_output(self, config, repo, capsys):
@@ -365,18 +369,25 @@ class TestRelayNextRunsTheTests:
         assert status["retries"]["builder"] == 3
         assert len(status["test_runs"]) == 4
 
-    def test_a_repo_without_a_profile_carries_on_and_says_so(self, config, repo, capsys):
+    def test_a_repo_without_a_profile_stops_and_says_so_when_it_goes_on(self, config, repo, capsys):
         git(repo, "rm", "-q", ".relay/profile.yaml")
         commit_all(repo)
         task_in_repo("bare", config, repo, UP_TO_REVIEW)
+        assert current("bare", config) == ("in_progress", "builder")
+        assert read_api.gate_check_payload("bare", config)["gate"]["state"] == "waiting_on_owner"
+        assert commands.cmd_override("bare", "reviewer", config) == 0
         out = capsys.readouterr().out
         assert current("bare", config) == ("in_progress", "reviewer")
         assert read_api.status_payload("bare", config)["test_runs"][0]["outcome"] == "not_run"
         assert "run the tests yourself and say so" in out
 
-    def test_a_task_with_no_working_directory_carries_on_and_says_so(self, config):
-        task_at("nowhere", config, UP_TO_REVIEW)
-        assert current("nowhere", config) == ("in_progress", "reviewer")
+    def test_a_task_with_no_working_directory_stops_and_says_so(self, config):
+        _started("nowhere", config)
+        for verdict, extra in UP_TO_REVIEW:
+            finish_step("nowhere", config, verdict, extra)
+            assert commands.cmd_next("nowhere", auto=False, config=config) == 0
+        assert current("nowhere", config) == ("in_progress", "builder")
+        assert read_api.gate_check_payload("nowhere", config)["gate"]["state"] == "waiting_on_owner"
         runs = read_api.status_payload("nowhere", config)["test_runs"]
         assert [(run["outcome"], run["step"]) for run in runs] == [("not_run", 3)]
         assert "no working directory" in runs[0]["reason"]
@@ -418,7 +429,7 @@ def task_on_branch(task_id: str, config: dict, repo: Path, test_command: str) ->
 
 class TestAChangedTestCommandNeedsTheOwner:
     def test_a_pass_with_a_changed_command_stops_for_the_owner(self, config, repo, capsys):
-        task_on_branch("swap", config, repo, "true")
+        task_on_branch("swap", config, repo, COUNTED)
         out = capsys.readouterr().out
         assert current("swap", config) == ("in_progress", "builder")
         gate = read_api.gate_check_payload("swap", config)["gate"]
@@ -429,7 +440,7 @@ class TestAChangedTestCommandNeedsTheOwner:
         assert "HUMAN GATE" in out
 
     def test_one_approval_covers_the_rest_of_the_task(self, config, repo, capsys):
-        task_on_branch("swap-ok", config, repo, "true")
+        task_on_branch("swap-ok", config, repo, COUNTED)
         assert commands.cmd_override("swap-ok", "reviewer", config) == 0
         assert "Relay's recorded test run: Tests passed" in capsys.readouterr().out
         for verdict in ("approved", "pass"):
@@ -438,11 +449,11 @@ class TestAChangedTestCommandNeedsTheOwner:
         assert current("swap-ok", config) == ("in_progress", "security")
 
     def test_changing_the_command_again_asks_again(self, config, repo):
-        task_on_branch("swap-twice", config, repo, "true")
+        task_on_branch("swap-twice", config, repo, COUNTED)
         assert commands.cmd_override("swap-twice", "reviewer", config) == 0
         finish_step("swap-twice", config, "approved")
         assert commands.cmd_next("swap-twice", auto=False, config=config) == 0
-        write_profile(repo, "exit 0")
+        write_profile(repo, "echo 3 passed in 0.1s")
         commit_all(repo)
         finish_step("swap-twice", config, "pass")
         assert commands.cmd_next("swap-twice", auto=False, config=config) == 0
@@ -450,7 +461,7 @@ class TestAChangedTestCommandNeedsTheOwner:
         assert read_api.gate_check_payload("swap-twice", config)["gate"]["state"] == "waiting_on_owner"
 
     def test_an_override_to_another_phase_accepts_nothing(self, config, repo):
-        task_on_branch("swap-other", config, repo, "true")
+        task_on_branch("swap-other", config, repo, COUNTED)
         assert commands.cmd_override("swap-other", "builder", config) == 0
         assert events_of_type("swap-other", db.EVENT_TEST_COMMAND_ACCEPTED) == []
         finish_step("swap-other", config, "ready-for-review")
@@ -458,23 +469,27 @@ class TestAChangedTestCommandNeedsTheOwner:
         assert read_api.gate_check_payload("swap-other", config)["gate"]["state"] == "waiting_on_owner"
 
     def test_the_acceptance_is_recorded_with_the_exact_command(self, config, repo, capsys):
-        task_on_branch("swap-exact", config, repo, "true")
+        task_on_branch("swap-exact", config, repo, COUNTED)
         out = capsys.readouterr().out
         assert "This task changed how the repo is tested." in out
-        assert "The base branch's test command: echo all good" in out
+        assert "The base branch's test command: echo 1 passed in 0.1s" in out
         assert commands.cmd_override("swap-exact", "reviewer", config) == 0
         accepted = events_of_type("swap-exact", db.EVENT_TEST_COMMAND_ACCEPTED)
         assert [(event["phase"], event["step"]) for event in accepted] == [("builder", 3)]
-        assert accepted[0]["payload"] == {"command": "true", "test_report": None,
-                                          "commit": git(repo, "rev-parse", "HEAD")}
+        (run_event,) = settings.get_db_connection().execute(
+            "SELECT id FROM events WHERE task_id='swap-exact' AND event_type='test_run'").fetchone()
+        payload = accepted[0]["payload"]
+        assert payload.pop("session")["agent"] is None
+        assert payload == {"command": COUNTED, "test_report": None, "commit": git(repo, "rev-parse", "HEAD"),
+                           "run_event": run_event}
 
     @pytest.mark.parametrize("base_profile, reason", [
-        (b'schema_version: 1\ncommands:\n  test: "echo all good"\nreleased: 2026-99-99\n',
+        (b'schema_version: 1\ncommands:\n  test: "echo 1 passed in 0.1s"\nreleased: 2026-99-99\n',
          "it holds a value YAML cannot build, such as the date 2026-99-99."),
         (SECURITYS_MERGE_KEYS.encode(),
          "it holds a YAML anchor, alias or merge key (&name, *name or an unquoted <<)."),
         (b"#" + b"x" * project_profile.MAX_PROFILE_BYTES + b"\n", "it is larger than 64 KB."),
-        (b'schema_version: 1\ncommands:\n  test: "echo all good"\n# \xff\n', "it is not UTF-8."),
+        (b'schema_version: 1\ncommands:\n  test: "echo 1 passed in 0.1s"\n# \xff\n', "it is not UTF-8."),
     ], ids=["a date that does not exist", "Security's merge keys", "over the size limit", "not UTF-8"])
     def test_a_base_profile_relay_refused_is_said_with_its_reason_beside_the_base_command(
             self, config, repo, capsys, base_profile, reason):
@@ -482,7 +497,7 @@ class TestAChangedTestCommandNeedsTheOwner:
         profile is reported as one Relay could not read."""
         (repo / ".relay" / "profile.yaml").write_bytes(base_profile)
         commit_all(repo, "a base profile Relay refuses")
-        task_on_branch("refused-base", config, repo, "true")
+        task_on_branch("refused-base", config, repo, COUNTED)
         out = capsys.readouterr().out
         assert "  The base branch's test command: (none)\n" in out
         assert f"  The base branch's profile could not be read: {reason}\n" in out
@@ -491,7 +506,7 @@ class TestAChangedTestCommandNeedsTheOwner:
         """YAML's own error takes several lines; the reason is given in one."""
         (repo / ".relay" / "profile.yaml").write_text("schema_version: 1\ncommands: [\n  test\n")
         commit_all(repo, "a base profile that is not YAML")
-        task_on_branch("not-yaml-base", config, repo, "true")
+        task_on_branch("not-yaml-base", config, repo, COUNTED)
         said = [line for line in capsys.readouterr().out.splitlines() if evidence.BASE_PROFILE_UNREAD in line]
         assert len(said) == 1
         assert said[0].startswith(f"  {evidence.BASE_PROFILE_UNREAD}: while parsing a flow sequence")
@@ -504,7 +519,7 @@ class TestAChangedTestCommandNeedsTheOwner:
         (repo / ".relay" / "profile.yaml").write_text(
             "schema_version: 1\ncommands: [‮evil​﻿\n  test\n", encoding="utf-8")
         commit_all(repo, "a base profile that is not YAML and holds format characters")
-        task_on_branch("format-characters-base", config, repo, "true")
+        task_on_branch("format-characters-base", config, repo, COUNTED)
         said = [line for line in capsys.readouterr().out.splitlines() if evidence.BASE_PROFILE_UNREAD in line]
         assert len(said) == 1
         assert said[0].startswith(f"  {evidence.BASE_PROFILE_UNREAD}: while parsing a flow sequence")
@@ -514,7 +529,7 @@ class TestAChangedTestCommandNeedsTheOwner:
     def test_a_base_with_no_profile_gets_no_line_on_its_profile(self, config, repo, capsys):
         git(repo, "rm", "-q", ".relay/profile.yaml")
         commit_all(repo, "no profile at the base")
-        task_on_branch("no-base-profile", config, repo, "true")
+        task_on_branch("no-base-profile", config, repo, COUNTED)
         out = capsys.readouterr().out
         assert "  The base branch's test command: (none)\n" in out
         assert evidence.BASE_PROFILE_UNREAD not in out
@@ -531,7 +546,7 @@ class TestAChangedTestCommandNeedsTheOwner:
         assert commands.cmd_next("swap-later", auto=False, config=config) == 0
         assert commands.cmd_override("swap-later", "tester", config) == 0
         git(repo, "checkout", "-q", "-b", "relay/swap-later")
-        write_profile(repo, "true")
+        write_profile(repo, COUNTED)
         commit_all(repo)
         finish_step("swap-later", config, "pass")
         assert commands.cmd_next("swap-later", auto=False, config=config) == 0
@@ -554,7 +569,7 @@ class TestAChangedTestCommandNeedsTheOwner:
         assert read_api.status_payload("swap-red", config)["retries"]["builder"] == 1
 
     def test_sending_it_back_is_not_a_confirmation(self, config, repo):
-        task_on_branch("swap-back", config, repo, "true")
+        task_on_branch("swap-back", config, repo, COUNTED)
         assert commands.cmd_send_back("swap-back", config, note="put the real tests back") == 0
         finish_step("swap-back", config, "ready-for-review")
         assert commands.cmd_next("swap-back", auto=False, config=config) == 0
@@ -575,11 +590,11 @@ class TestDecideRoutingWithATestRun:
         assert (decision.outcome, decision.next_phase, decision.counts_as_retry) == (
             "advance", "builder", True)
 
-    @pytest.mark.parametrize("outcome", ["passed", "not_run"])
-    def test_a_passing_or_absent_run_changes_nothing(self, outcome):
+    @pytest.mark.parametrize("outcome, then", [("passed", "advance"), ("not_run", "owner_gate"),
+                                               ("not_counted", "owner_gate")])
+    def test_a_passing_run_goes_on_and_no_proof_stops_for_the_owner(self, outcome, then):
         decision = self.decide("builder", "ready-for-review", outcome)
-        assert (decision.outcome, decision.next_phase, decision.counts_as_retry) == (
-            "advance", "reviewer", False)
+        assert (decision.outcome, decision.next_phase, decision.counts_as_retry) == (then, "reviewer", False)
 
     def test_concerns_plus_a_failing_run_do_not_wait_for_the_owner(self):
         decision = self.decide("tester", "pass_with_concerns", "failed")
@@ -604,3 +619,29 @@ class TestDecideRoutingWithATestRun:
         decision = self.decide("reviewer", "changes_requested", "failed")
         assert (decision.next_phase, decision.reason) == (
             "builder", "reviewer verdict: changes_requested")
+
+
+def test_the_profile_at_a_commit_is_asked_of_git_once(repo, monkeypatch):
+    asked, real = [], evidence._git
+    monkeypatch.setattr(evidence, "_git", lambda worktree, *args: asked.append(args[0]) or real(worktree, *args))
+    commit = evidence.head_commit(repo)
+    first, second = evidence.profile_at(repo, commit), evidence.profile_at(repo, commit)
+    assert first == second and first[0] is not None and first[0] is not second[0]
+    assert asked.count("show") == 1
+    evidence.uncommitted_changes(repo), evidence.uncommitted_changes(repo), evidence.head_commit(repo)
+    assert (asked.count("status"), asked.count("rev-parse")) == (2, 2)      # these are always asked again
+
+
+def test_a_profile_git_could_not_show_is_asked_for_again(repo, monkeypatch):
+    commit, real = evidence.head_commit(repo), evidence._git
+    monkeypatch.setattr(evidence, "_git", lambda worktree, *args: real(worktree, "no-such-command"))
+    assert evidence.profile_at(repo, commit) == (None, None)
+    monkeypatch.setattr(evidence, "_git", real)
+    assert evidence.profile_at(repo, commit)[0] is not None
+
+
+def test_relays_own_profile_runs_the_suite_in_several_processes():
+    root = Path(__file__).resolve().parents[2]
+    command = (root / ".relay" / "profile.yaml").read_text()
+    assert re.search(r"pytest .* -n \d+ .*--junitxml=\.\./test-results/junit\.xml", command)
+    assert "pytest-xdist" in (root / "CONTRIBUTING.md").read_text()

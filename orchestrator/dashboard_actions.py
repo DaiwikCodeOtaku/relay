@@ -9,6 +9,7 @@ A decision carries the step, the gate and a fingerprint of the evidence the
 page showed. `relay decide` refuses it when any of them has moved on.
 """
 
+import json
 import os
 import re
 import shutil
@@ -116,13 +117,27 @@ def start_run(task_id: str) -> dict:
     except SystemExit:
         config = {}
     configured = providers.configured_provider_binaries(config) or [("claude", "claude")]
-    if not any(shutil.which(binary) is not None for _, binary in configured):
+    if not any(shutil.which(binary) is not None for _, binary in configured) and _needs_a_role(task_id):
         names = ", ".join(f"`{binary}`" for _, binary in configured)
         if configured == [("claude", "claude")]:
             return _answer(1, "Claude Code (`claude`) is not on this dashboard's PATH, so no role can be started. "
                               "Install it, then start the dashboard again.")
         return _answer(1, f"None of the configured role providers ({names}) are on this dashboard's PATH, "
                           f"so no role can be started. Install one, then start the dashboard again.")
+    return _launch_run(task_id)
+
+
+def _needs_a_role(task_id: str) -> bool:
+    """Whether `relay run` would start a role next. Where only Relay's own
+    test run is missing, no role's program has to be there."""
+    try:
+        gate = json.loads(_relay("gate-check", task_id, "--json")["output"])["gate"]
+        return not (gate["state"] == "ready" and gate["next_phase"] == "done")
+    except (ValueError, KeyError, TypeError):
+        return True
+
+
+def _launch_run(task_id: str) -> dict:
     # The task's lock refuses a second run in any case. On a busy machine that refusal can come
     # after the watch below has ended, so a run already under way is looked for first.
     if any(process.task == task_id for process in running.alive_processes(settings.RELAY_HOME)):

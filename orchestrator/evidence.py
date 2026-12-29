@@ -16,6 +16,7 @@ ledger: recorded_runs.py records what this returns.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import os
 import re
 import signal
@@ -25,22 +26,32 @@ import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import audit_ledger
 import project_profile
 import scratch_checkout
 import seen_to_fail
 import stop_signals
+import summary_counts
 import test_harness
 from printable import printable
 
 # What a run can come to (the `outcome` of a recorded run).
-OUTCOME_PASSED = "passed"                # the command exited 0
-# the command exited non-zero, or exited 0 with no tests run, without the
-# report the profile names, or without the clean checkout it asks for
+# the command exited 0, and at least one test ran and none failed
+OUTCOME_PASSED = "passed"
+# the command exited non-zero, or exited 0 with a failure in its report or
+# summary, with no tests run, without the report the profile names, or
+# without the clean checkout it asks for
 OUTCOME_FAILED = "failed"
 OUTCOME_TIMED_OUT = "timed_out"          # the command ran past the time limit and was stopped
 OUTCOME_UNCOMMITTED = "uncommitted"      # the worktree has changes that are not in a commit
 OUTCOME_PROFILE_BROKEN = "profile_broken"  # the branch removed or broke the profile its base has
 OUTCOME_NOT_RUN = "not_run"              # there was nothing Relay could run (no usable profile)
+# the command exited 0, but nothing said how many tests ran
+OUTCOME_NOT_COUNTED = "not_counted"
+
+# Outcomes only the owner can do something about: a Builder sent back for one
+# would find nothing broken.
+UNPROVEN_OUTCOMES = (OUTCOME_NOT_RUN, OUTCOME_NOT_COUNTED)
 
 # Outcomes that mean the work is not ready, whatever the agent's verdict says.
 FAILING_OUTCOMES = (OUTCOME_FAILED, OUTCOME_TIMED_OUT, OUTCOME_UNCOMMITTED, OUTCOME_PROFILE_BROKEN)
@@ -77,7 +88,14 @@ HARNESS_UNCHECKED_TIP_UNREAD = ("the profile at the base commit {base} could not
 BASE_COMMIT_SHOWN = 12
 _FULL_COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # Why a run's counts were not checked for 0 or fewer tests.
-COUNTS_UNCHECKED_NO_REPORT = "the profile names no test report"
+COUNTS_UNCHECKED_NO_REPORT = "the profile names no test report, and the output held no summary Relay knows"
+# Where a run's counts came from (`counts_source`). A record with neither was
+# made before Relay read failures out of them.
+COUNTS_FROM_REPORT = "report"
+COUNTS_FROM_OUTPUT = "output"
+NOT_COUNTED = ("The tests exited cleanly, but Relay could not tell how many ran. Have the command write a JUnit "
+               "report and name it as test_report in .relay/profile.yaml, or use one that prints a count Relay "
+               "knows (for Go, `go test -v ./...`). See docs/profile.md.")
 # What a drop in tests run is measured from (`tests_drop["reference"]`).
 DROP_FROM_BASE = "base"
 DROP_FROM_PREVIOUS = "previous run"
@@ -86,7 +104,12 @@ SUMMARY_REASON_LIMIT = 400
 
 
 def _git(worktree: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True)
+    return subprocess.run(["git", *args], cwd=worktree, env=audit_ledger.git_environment(),
+                          capture_output=True, text=True)
+
+
+class GitCannotSay(Exception):
+    """Git could not tell whether a checkout has uncommitted changes."""
 
 
 def head_commit(worktree: Path) -> str | None:
@@ -97,10 +120,13 @@ def head_commit(worktree: Path) -> str | None:
 
 def uncommitted_changes(worktree: Path) -> list[str]:
     """Paths that are changed or new and not ignored. A test run only proves
-    something about a commit, so any of these makes the run meaningless."""
-    result = _git(worktree, "status", "--porcelain")
+    something about a commit, so any of these makes the run meaningless.
+    Raises GitCannotSay when git fails: no answer is not "nothing changed".
+    What the owner's git config hides from `git status` is asked for."""
+    result = _git(worktree, "status", "--porcelain", "--untracked-files=normal")
     if result.returncode != 0:
-        return []
+        said = result.stderr.strip().splitlines()
+        raise GitCannotSay(printable(said[0] if said else "git status failed", SUMMARY_REASON_LIMIT))
     return [line[3:] for line in result.stdout.splitlines() if line.strip()]
 
 
@@ -138,23 +164,36 @@ def profile_at(worktree: Path, commit: str) -> tuple[object, str | None]:
     does not read it; the second is set, in one line, only when Relay
     refused it: larger than the size limit (its size is asked first), not
     UTF-8, or refused by bounded_yaml."""
-    at_commit = f"{commit}:{project_profile.PROFILE_RELATIVE_PATH.as_posix()}"
-    sized = _git(worktree, "cat-file", "-s", at_commit)
-    if sized.returncode != 0:
-        return None, None
-    if not project_profile.fits_the_size_limit(sized.stdout):
-        return None, f"it {project_profile.TOO_LARGE}."
+    read = _profile_text if is_full_commit_id(commit) else _profile_text.__wrapped__
     try:
-        shown = _git(worktree, "show", at_commit)
+        return project_profile.profile_in(read(worktree, commit)), None
+    except _NoProfile:
+        return None, None
     except UnicodeDecodeError:
         return None, "it is not UTF-8."
-    if shown.returncode != 0:
-        return None, None
-    try:
-        return project_profile.profile_in(shown.stdout), None
     except project_profile.Unreadable as problem:
         # YAML's own errors take several lines; the reason is printed in one.
         return None, " ".join(problem.why.split())
+
+
+class _NoProfile(Exception):
+    """There is no profile at the commit, or git could not show it."""
+
+
+@functools.lru_cache(maxsize=16)
+def _profile_text(worktree: Path, commit: str) -> str:
+    """The profile's text at a commit, asked of git once: what a full commit
+    id names never changes. Only an answer is kept, never a failure."""
+    at_commit = f"{commit}:{project_profile.PROFILE_RELATIVE_PATH.as_posix()}"
+    sized = _git(worktree, "cat-file", "-s", at_commit)
+    if sized.returncode != 0:
+        raise _NoProfile
+    if not project_profile.fits_the_size_limit(sized.stdout):
+        raise project_profile.Unreadable(f"it {project_profile.TOO_LARGE}.")
+    shown = _git(worktree, "show", at_commit)
+    if shown.returncode != 0:
+        raise _NoProfile
+    return shown.stdout
 
 
 def base_rules(worktree: Path, base_commit: str, at_fork) -> tuple[object, str | None]:
@@ -181,6 +220,21 @@ def _test_setup_in(data) -> tuple[str | None, str | None]:
     report = data.get("test_report")
     return (command if isinstance(command, str) else None,
             report if isinstance(report, str) else None)
+
+
+# What a profile says about a project's tests. None of them says the tests pass.
+SETUP_MISSING = "missing"
+SETUP_NOT_COUNTED = "set up, not counted"
+SETUP_WITH_REPORT = "set up, with a report"
+
+
+def setup_in(data) -> str:
+    """Which of the three a profile's data is. "Not counted" names no
+    test_report, so a count can only come from the tool's own summary."""
+    command, report = _test_setup_in(data)
+    if not (command or "").strip():
+        return SETUP_MISSING
+    return SETUP_WITH_REPORT if report else SETUP_NOT_COUNTED
 
 
 @dataclass
@@ -231,6 +285,10 @@ class TestRun:
     seen_to_fail_log: str | None = None
     # Why the harness files could not be checked, when they could not.
     harness_unchecked: str | None = None
+    # "report" or "output": where `counts` were read, or None for no counts.
+    counts_source: str | None = None
+    # A digest of the base's rules this run was made under (rules_in_force).
+    rules: str | None = None
     # The base profile's checks that ran after the tests passed, in order:
     # {"name", "command", "outcome", "exit_code", "duration_seconds", "log"}.
     # A record has this key only when the base names checks.
@@ -249,10 +307,10 @@ def not_run(reason: str, commit: str | None = None) -> TestRun:
     return TestRun(outcome=OUTCOME_NOT_RUN, reason=reason, commit=commit)
 
 
-def _junit_suites(path: Path) -> list | None:
-    """The <testsuite> elements of a JUnit XML report, or None when the file
-    is missing, too big, not XML, or not a JUnit report. A single
-    <testsuite> or a <testsuites> wrapper is accepted."""
+def _junit_report(path: Path) -> tuple | None:
+    """(the root element, its <testsuite> elements) of a JUnit XML report, or
+    None when the file is missing, too big, not XML, or not a JUnit report. A
+    single <testsuite> or a <testsuites> wrapper is accepted."""
     try:
         if not path.is_file() or path.stat().st_size > MAX_REPORT_BYTES:
             return None
@@ -270,7 +328,17 @@ def _junit_suites(path: Path) -> list | None:
         suites = root.findall("testsuite")
     else:
         return None
-    return suites or None
+    return (root, suites) if suites else None
+
+
+_COUNT_NAMES = ("tests", "failures", "errors", "skipped")
+
+
+def _count_on(suite, name: str) -> int:
+    """An element's own total. A disabled test did not run either, and a
+    writer that counts both kinds counts them apart."""
+    total = int(suite.get(name) or 0)
+    return total + int(suite.get("disabled") or 0) if name == "skipped" else total
 
 
 def parse_junit_report(path: Path) -> dict | None:
@@ -278,29 +346,54 @@ def parse_junit_report(path: Path) -> dict | None:
 
     None when the file is missing, too big, not XML, or not a JUnit report.
     Accepts a single <testsuite> or a <testsuites> wrapper; nested suites
-    are not counted twice."""
-    suites = _junit_suites(path)
-    if suites is None:
+    are not counted twice. A failure, an error or a skip written anywhere in
+    the report counts, also where a total above or below it leaves it out."""
+    report = _junit_report(path)
+    if report is None:
         return None
-    counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
-    for suite in suites:
-        for name in counts:
-            # JUnit writers disagree on the name of the skipped count.
-            value = suite.get(name) or (suite.get("disabled") if name == "skipped" else None)
-            try:
-                counts[name] += int(value or 0)
-            except ValueError:
-                return None
+    root, suites = report
+    try:
+        counts = {name: sum(_count_on(suite, name) for suite in suites) for name in _COUNT_NAMES}
+        # The wrapper's totals mostly repeat its suites', so they are compared, never added.
+        declared = [root, *root.iter("testsuite")]
+        for name in ("failures", "errors", "skipped"):
+            counts[name] = _larger(counts[name], [_count_on(element, name) for element in declared])
+    except ValueError:
+        return None
+    cases = [element for suite in suites for element in suite.iter("testcase")]
+    results = [_case_of(element).result for element in cases]
+    for name, result in (("failures", seen_to_fail.CASE_FAILURE), ("errors", seen_to_fail.CASE_ERROR),
+                         ("skipped", seen_to_fail.CASE_SKIPPED)):
+        counts[name] = _larger(counts[name], [results.count(result)])
+    if not any(suite.get("tests") for suite in suites):
+        counts["tests"] = len(cases)
     return counts
+
+
+def _larger(total: int, others: list[int]) -> int:
+    """The largest, except that a negative total stays: it makes the report impossible."""
+    return total if total < 0 else max([total, *others])
+
+
+def cannot_add_up(counts: dict) -> bool:
+    """True for totals no run of tests could give."""
+    bad = counts["failures"] + counts["errors"]
+    return min(counts.values()) < 0 or (not bad and counts["skipped"] > counts["tests"]) or (
+        bool(bad) and counts["tests"] <= 0)
 
 
 def junit_cases(path: Path) -> list[seen_to_fail.Case] | None:
     """Every <testcase> in a JUnit XML report, with what it came to, or None
     when the report is refused for any reason parse_junit_report refuses it."""
-    suites = _junit_suites(path)
-    if suites is None:
+    report = _junit_report(path)
+    if report is None:
         return None
+    _root, suites = report
     return [_case_of(element) for suite in suites for element in suite.iter("testcase")]
+
+
+# What a writer puts in a case's `status` when it adds no <skipped> to it.
+_DID_NOT_RUN = {"notrun", "disabled", "skipped"}
 
 
 def _case_of(element) -> seen_to_fail.Case:
@@ -308,7 +401,10 @@ def _case_of(element) -> seen_to_fail.Case:
     outcomes = {child.tag: child for child in element
                 if child.tag in (seen_to_fail.CASE_FAILURE, seen_to_fail.CASE_ERROR, seen_to_fail.CASE_SKIPPED)}
     result = next((tag for tag in (seen_to_fail.CASE_FAILURE, seen_to_fail.CASE_ERROR, seen_to_fail.CASE_SKIPPED)
-                   if tag in outcomes), seen_to_fail.CASE_PASSED)
+                   if tag in outcomes), None)
+    if result is None:
+        result = (seen_to_fail.CASE_SKIPPED if (element.get("status") or "").lower() in _DID_NOT_RUN
+                  else seen_to_fail.CASE_PASSED)
     message = ""
     if result in outcomes:
         said = (outcomes[result].get("message") or outcomes[result].text or "").strip()
@@ -332,6 +428,7 @@ def _run_command(command: str, worktree: Path, log_path: Path, timeout_seconds: 
         # `relay stop` or a closed terminal ends Relay, not this group, so Relay stops it first.
         with stop_signals.raised():
             process = subprocess.Popen(["sh", "-c", command], cwd=worktree, stdout=log,
+                                       env=audit_ledger.git_environment(),
                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                        start_new_session=True)
             try:
@@ -346,7 +443,6 @@ def _run_command(command: str, worktree: Path, log_path: Path, timeout_seconds: 
                 stop_signals.ignore_from_here()
                 _stop_group(process)
                 raise
-    _keep_end_of_log(log_path)
     return exit_code, timed_out
 
 
@@ -470,7 +566,11 @@ def run_tests(worktree: Path, log_path: Path, *, base_commit: str | None = None,
     if run.commit is None:
         run.reason = "The working directory is not a git checkout, so a run would not belong to a commit."
         return run
-    changed = uncommitted_changes(worktree)
+    try:
+        changed = uncommitted_changes(worktree)
+    except GitCannotSay as problem:
+        run.reason = f"Git could not say whether everything is committed ({problem}), so nothing was run."
+        return run
     if changed:
         run.outcome = OUTCOME_UNCOMMITTED
         run.reason = (f"Not committed: {_listed(changed)}. "
@@ -478,6 +578,7 @@ def run_tests(worktree: Path, log_path: Path, *, base_commit: str | None = None,
         return run
 
     rules, rules_unread = base_rules(worktree, base_commit, base_data) if base_commit else (None, None)
+    run.rules = rules_in_force(worktree, base_commit)
     base_setup = _BaseSetup(fork=fork_point(worktree, base_commit), rules=rules,
                             rules_unread=rules_unread, command=base_command, report=base_report,
                             base_commit=base_commit)
@@ -495,7 +596,7 @@ def run_tests(worktree: Path, log_path: Path, *, base_commit: str | None = None,
         run.reason = f"The test command was stopped after {timeout_seconds} seconds."
     else:
         run.outcome = OUTCOME_PASSED if ran.exit_code == 0 else OUTCOME_FAILED
-    run.counts = ran.counts
+    run.counts, run.counts_source = ran.counts, ran.counts_source if ran.counts else None
     _check_the_counts(run)
     _check_nothing_was_left_behind(run, worktree)
     _run_the_checks(run, worktree, rules, log_path, timeout_seconds)
@@ -532,6 +633,7 @@ class _Ran:
     duration_seconds: float
     counts: dict | None
     cases: list | None
+    counts_source: str
 
 
 def _look_at_the_branch(run: TestRun, worktree: Path, base_setup: _BaseSetup) -> list[str]:
@@ -584,19 +686,34 @@ def _run_and_read(command: str, folder: Path, report_relative: str | None, log_p
                   timeout_seconds: int, *, in_scratch: bool, want_cases: bool) -> _Ran:
     """Run a test command in `folder` and read the report it wrote there."""
     report_path = folder / report_relative if report_relative and _is_inside(report_relative) else None
-    started_at = time.time()
+    before = _file_as_it_is(report_path)
     started = time.monotonic()
     exit_code, timed_out = _run_command(command, folder, log_path, timeout_seconds,
                                         stop_leftovers=in_scratch)
     duration = round(time.monotonic() - started, 1)
     counts = cases = None
+    if report_relative is None:
+        # Read before the log is cut to size, so an early summary counts too.
+        counts = summary_counts.counts_in_file(log_path)
     # Only a report this run wrote counts: an old file left on disk would
     # put a previous run's numbers on this one.
-    if report_path is not None and _written_since(report_path, started_at):
+    elif report_path is not None and _file_as_it_is(report_path) != before:
         counts = parse_junit_report(report_path)
         if counts is not None and want_cases:
             cases = junit_cases(report_path)
-    return _Ran(exit_code, timed_out, duration, counts, cases)
+    _keep_end_of_log(log_path)
+    return _Ran(exit_code, timed_out, duration, counts, cases,
+                COUNTS_FROM_OUTPUT if report_relative is None else COUNTS_FROM_REPORT)
+
+
+def _file_as_it_is(path: Path | None) -> tuple | None:
+    """What tells one writing of a file from the next, or None when there is
+    none. The file itself is left where it is, whoever it belongs to."""
+    try:
+        found = path.stat() if path is not None else None
+    except OSError:
+        return None
+    return found and (found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns)
 
 
 def _is_inside(relative: str) -> bool:
@@ -616,22 +733,67 @@ def tests_run_in(counts: dict | None) -> int | None:
 
 
 def _check_the_counts(run: TestRun) -> None:
-    """A passing exit code with no tests run, or with no readable report
-    where the profile names one, is a failure."""
+    """A passing exit code is a pass only when the counts agree: a failure
+    in them, no tests run, totals that cannot add up, or no readable report
+    where the profile names one, is a failure. With no report and no summary
+    Relay knows, the run is not counted, and the owner is asked."""
     run.tests_run = tests_run_in(run.counts)
-    if run.test_report is None:
+    if run.counts is None and run.test_report is None:
         run.counts_unchecked = COUNTS_UNCHECKED_NO_REPORT
-        return
     if run.outcome != OUTCOME_PASSED:
         return
     if run.counts is None:
-        run.outcome = OUTCOME_FAILED
-        run.reason = (f"The profile names {printable(run.test_report)}, but this run did not "
-                      "write a readable report.")
-    elif run.tests_run == 0:
-        run.outcome = OUTCOME_FAILED
-        run.reason = (f"0 tests ran (the report counts {run.counts['tests']} tests, "
-                      f"{run.counts['skipped']} of them skipped).")
+        run.outcome, run.reason = (
+            (OUTCOME_NOT_COUNTED, NOT_COUNTED) if run.test_report is None else
+            (OUTCOME_FAILED, f"The profile names {printable(run.test_report)}, but this run did not "
+                             "write a readable report."))
+        return
+    problem = _problem_in(run.counts, "report" if run.counts_source == COUNTS_FROM_REPORT else "output")
+    if problem:
+        run.outcome, run.reason = OUTCOME_FAILED, problem
+
+
+def _problem_in(counts: dict, where: str) -> str | None:
+    """Why a run that exited 0 with these counts did not pass, or None."""
+    bad = counts["failures"] + counts["errors"]
+    if cannot_add_up(counts):
+        return (f"The {where}'s totals cannot be right: {counts['tests']} tests, {bad} failed, "
+                f"{counts['skipped']} skipped.")
+    if bad:
+        return f"The {where} counts {bad} failed of {counts['tests']} tests, though the command exited 0."
+    if tests_run_in(counts) == 0:
+        return f"0 tests ran (the {where} counts {counts['tests']} tests, {counts['skipped']} of them skipped)."
+    return None
+
+
+def rules_in_force(worktree: Path, base_commit: str | None) -> str | None:
+    """A digest of everything a run at this checkout takes from the base:
+    the command and report path at the fork point, and the harness list,
+    clean mode and checks at the base commit Relay confirmed. A run made
+    under other rules does not stand for these. None with no base."""
+    if base_commit is None:
+        return None
+    at_fork, fork_unread = base_profile(worktree, base_commit)
+    rules, rules_unread = profile_at(worktree, base_commit)
+    listed = rules if isinstance(rules, dict) else {}
+    return audit_ledger.digest([
+        *_test_setup_in(at_fork), fork_unread, rules_unread,
+        {name: str(listed.get(name)) for name in ("test_harness", "test_clean_checkout", "checks")}])
+
+
+def is_current(run: dict, worktree: Path, base_commit: str | None) -> bool:
+    """True when a recorded run says what a new one would be asked: it was
+    made at the commit the checkout is on, by a Relay that reads failures
+    out of the counts, and under the rules the base has now."""
+    return ("counts_source" in run and run.get("commit") is not None
+            and run["commit"] == head_commit(worktree) and run.get("rules") == rules_in_force(worktree, base_commit))
+
+
+def is_proof(run: dict | None) -> bool:
+    """True for a run that passed and counted at least one test."""
+    counted = (run or {}).get("tests_run")
+    return bool(run and run.get("outcome") == OUTCOME_PASSED and "counts_source" in run
+                and isinstance(counted, int) and not isinstance(counted, bool) and counted > 0)
 
 
 def _run_the_checks(run: TestRun, worktree: Path, rules, log_path: Path, timeout_seconds: int) -> None:
@@ -653,6 +815,7 @@ def _run_the_checks(run: TestRun, worktree: Path, rules, log_path: Path, timeout
         log = _log_beside(log_path, f"check-{check['name']}")
         started = time.monotonic()
         exit_code, timed_out = _run_command(check["run"], worktree, log, timeout_seconds)
+        _keep_end_of_log(log)
         outcome = OUTCOME_TIMED_OUT if timed_out else OUTCOME_PASSED if exit_code == 0 else OUTCOME_FAILED
         run.checks.append({"name": check["name"], "command": check["run"], "outcome": outcome, "exit_code": exit_code,
                            "duration_seconds": round(time.monotonic() - started, 1), "log": log.name})
@@ -673,16 +836,21 @@ def _check_nothing_was_left_behind(run: TestRun, worktree: Path, who: str = "The
     tracked files, leave unignored output, or commit, break that. A run
     that already failed keeps that outcome; the extra problem is added to
     its reason."""
-    left_behind = uncommitted_changes(worktree)
+    try:
+        left_behind, unsaid = uncommitted_changes(worktree), None
+    except GitCannotSay as cannot:
+        left_behind, unsaid = [], cannot
     problem = None
-    if head_commit(worktree) != run.commit:
+    if unsaid:
+        problem = f"Git could not say what {who[:1].lower()}{who[1:]} left behind ({unsaid})."
+    elif head_commit(worktree) != run.commit:
         problem = f"{who} moved the branch to a different commit while it ran."
     elif left_behind:
         problem = (f"{who} changed or created files that are not ignored: "
                    f"{_listed(left_behind)}. Add generated files to .gitignore.")
     if problem:
-        if run.outcome == OUTCOME_PASSED:
-            run.outcome = OUTCOME_UNCOMMITTED
+        if run.outcome in (OUTCOME_PASSED, OUTCOME_NOT_COUNTED):
+            run.outcome, run.reason = OUTCOME_UNCOMMITTED, None
         run.reason = " ".join(part for part in (run.reason, problem) if part)
 
 
@@ -813,14 +981,6 @@ def listed_printable(paths: list[str]) -> str:
     return _listed([printable(path) for path in paths])
 
 
-def _written_since(path: Path, started_at: float) -> bool:
-    try:
-        # A second of slack: some filesystems round modification times down.
-        return path.stat().st_mtime >= started_at - 1
-    except OSError:
-        return False
-
-
 def drop_sentence(drop: dict) -> str:
     """"N fewer tests ran than at the base (B before, H now)", or "... than
     the previous run"."""
@@ -891,15 +1051,20 @@ def summary(run: dict) -> str:
                  OUTCOME_PROFILE_BROKEN: "not run: the profile was removed or broken"}[outcome]
         return f"Tests {label} at {commit}. {run.get('reason') or ''}".strip()
     counts = run.get("counts")
+    if outcome == OUTCOME_NOT_COUNTED:
+        return (f"Tests exited 0 at {commit} in {run.get('duration_seconds')}s, but Relay could not tell how many "
+                "ran, so this is not a pass." + "".join(f" {sentence}." for sentence in _later_sentences(run)))
     if run.get("counts_unchecked"):
         counted = f"counts unknown ({run['counts_unchecked']}), so Relay could not check for 0 or fewer tests"
     elif counts:
         counted = (f"{counts['tests']} tests, {counts['failures'] + counts['errors']} failed, "
                    f"{counts['skipped']} skipped")
+        if run.get("counts_source") == COUNTS_FROM_OUTPUT:
+            counted += " (counted from the output)"
     else:
         counted = "counts unknown (the profile names no test report, or none was written)"
     if outcome == OUTCOME_FAILED and run.get("exit_code") == 0:
-        # Exit 0 that is still a failure: 0 tests, or no readable report.
+        # Exit 0 that is still a failure: a failure in the counts, 0 tests, or no readable report.
         failed = f"FAILED ({printable(run.get('reason'), SUMMARY_REASON_LIMIT)})"
     else:
         failed = f"FAILED (exit code {run.get('exit_code')})"

@@ -130,7 +130,7 @@ class TestAChangedHarnessIsFlagged:
     def test_a_branch_that_edits_only_the_script_its_command_runs_stops_for_the_owner(
             self, config, script_repo, capsys):
         task_in_repo("harness", config, script_repo, UP_TO_BUILD)
-        branch_edits(script_repo, "scripts/run-tests.sh", "exit 0\n", branch="relay/harness")
+        branch_edits(script_repo, "scripts/run-tests.sh", "echo 1 passed in 0.1s\n", branch="relay/harness")
         finish_step("harness", config, "ready-for-review")
         assert commands.cmd_next("harness", auto=False, config=config) == 0
         out = capsys.readouterr().out
@@ -215,7 +215,7 @@ class TestABranchWithNoSharedHistory:
             self, config, script_repo, capsys):
         task_in_repo("orphan", config, script_repo, UP_TO_BUILD)
         git(script_repo, "checkout", "-q", "--orphan", "relay/orphan")
-        (script_repo / "scripts" / "run-tests.sh").write_text("exit 0\n")
+        (script_repo / "scripts" / "run-tests.sh").write_text("echo 1 passed in 0.1s\n")
         commit_all(script_repo)
         finish_step("orphan", config, "ready-for-review")
         assert commands.cmd_next("orphan", auto=False, config=config) == 0
@@ -232,7 +232,7 @@ class TestABranchWithNoSharedHistory:
             self, config, script_repo, capsys):
         task_in_repo("orphan-ok", config, script_repo, UP_TO_BUILD)
         git(script_repo, "checkout", "-q", "--orphan", "relay/orphan-ok")
-        (script_repo / "scripts" / "run-tests.sh").write_text("exit 0\n")
+        (script_repo / "scripts" / "run-tests.sh").write_text("echo 1 passed in 0.1s\n")
         commit = commit_all(script_repo)
         finish_step("orphan-ok", config, "ready-for-review")
         assert commands.cmd_next("orphan-ok", auto=False, config=config) == 0
@@ -264,7 +264,7 @@ class TestTheOwnersAcceptance:
     def test_one_approval_covers_that_harness_change_and_a_further_change_asks_again(
             self, config, script_repo, capsys):
         task_in_repo("harness-ok", config, script_repo, UP_TO_BUILD)
-        branch_edits(script_repo, "scripts/run-tests.sh", "exit 0\n", branch="relay/harness-ok")
+        branch_edits(script_repo, "scripts/run-tests.sh", "echo 1 passed in 0.1s\n", branch="relay/harness-ok")
         finish_step("harness-ok", config, "ready-for-review")
         assert commands.cmd_next("harness-ok", auto=False, config=config) == 0
         assert commands.cmd_override("harness-ok", "reviewer", config) == 0
@@ -277,20 +277,20 @@ class TestTheOwnersAcceptance:
 
         finish_step("harness-ok", config, "approved")
         assert commands.cmd_next("harness-ok", auto=False, config=config) == 0
-        branch_edits(script_repo, "src/app.py", "x = 2\n")
-        finish_step("harness-ok", config, "pass")
+        finish_step("harness-ok", config, "pass", f"commit: {branch_edits(script_repo, 'src/app.py', 'x = 2')}\n")
         assert commands.cmd_next("harness-ok", auto=False, config=config) == 0
-        assert current("harness-ok", config) == ("in_progress", "security")
+        # It went on without asking: to the Reviewer, who has not seen the Tester's commit.
+        assert current("harness-ok", config) == ("in_progress", "reviewer")
 
     def test_a_further_harness_change_asks_again(self, config, script_repo):
         task_in_repo("harness-twice", config, script_repo, UP_TO_BUILD)
-        branch_edits(script_repo, "scripts/run-tests.sh", "exit 0\n", branch="relay/harness-twice")
+        branch_edits(script_repo, "scripts/run-tests.sh", "echo 1 passed in 0.1s\n", branch="relay/harness-twice")
         finish_step("harness-twice", config, "ready-for-review")
         assert commands.cmd_next("harness-twice", auto=False, config=config) == 0
         assert commands.cmd_override("harness-twice", "reviewer", config) == 0
         finish_step("harness-twice", config, "approved")
         assert commands.cmd_next("harness-twice", auto=False, config=config) == 0
-        branch_edits(script_repo, "scripts/run-tests.sh", "true\n")
+        branch_edits(script_repo, "scripts/run-tests.sh", "echo 1 passed in 0.2s\n")
         finish_step("harness-twice", config, "pass")
         assert commands.cmd_next("harness-twice", auto=False, config=config) == 0
         gate = read_api.gate_check_payload("harness-twice", config)["gate"]

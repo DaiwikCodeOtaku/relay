@@ -8,10 +8,15 @@ test that uses it fails on its assertions, not on an import, when it runs
 against the code from before the Arbiter.
 """
 
+from pathlib import Path
+
 import yaml
 
+import audit_ledger
+import base_trust
 import commands
 import db
+import evidence
 import read_api
 import routing
 import run_state
@@ -71,8 +76,13 @@ def runs_recorded_as(monkeypatch, every_run: dict | None = None,
     def record(task_id, state, phase, verdict, step, config):
         if (phase, verdict) not in routing.VERDICTS_RELAY_TESTS or not settings._sqlite_enabled(config):
             return None
+        checkout = settings._task_cwd(state)
         run = {"outcome": "passed", "command": "make test", "exit_code": 0,
                "commit": f"c{step:03d}", "duration_seconds": 1}
+        if checkout:  # what Relay's own run at this commit would leave
+            base_commit = base_trust.recorded_commit(task_id, state, config)
+            run.update(commit=audit_ledger.current_head(checkout), tests_run=1, counts_source="output",
+                       rules=evidence.rules_in_force(Path(checkout), base_commit))
         run.update(every_run or {})
         if phase == "tester":
             run.update(at_the_tester or {})

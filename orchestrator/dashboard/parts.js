@@ -32,6 +32,8 @@ const SHAPES = {
   stopped: [["path", { d: "M8 2.6 14 13H2zM8 6.6v3.2M8 11.2v.6", fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linejoin": "round" }]],
   quiet: [["path", { d: "M8 2.6 14 13H2zM8 6.6v3.2M8 11.2v.6", fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linejoin": "round" }]],
   done: [["path", { d: "m3 8.4 3.3 3.3L13 5", fill: "none", stroke: "currentColor", "stroke-width": 1.9 }]],
+  done_unknown: [["path", { d: "m3 8.4 3.3 3.3L13 5M3 14h10", fill: "none", stroke: "currentColor", "stroke-width": 1.4, "stroke-dasharray": "2 1.4" }]],
+  not_verified: [["path", { d: "M3 3h10v10H3zM8 5.6v3.4M8 10.6v.6", fill: "none", stroke: "currentColor", "stroke-width": 1.5 }]],
   abandoned: [["path", { d: "M3.5 8h9", fill: "none", stroke: "currentColor", "stroke-width": 1.9 }]],
   bad: [["path", { d: "m4 4 8 8M12 4l-8 8", fill: "none", stroke: "currentColor", "stroke-width": 1.9 }]],
   unknown: [["path", { d: "M5.6 6.2a2.4 2.4 0 1 1 3.3 2.2c-.6.3-.9.7-.9 1.4M8 11.8v.7", fill: "none", stroke: "currentColor", "stroke-width": 1.5 }]],
@@ -74,7 +76,7 @@ export function mark() {
 
 export const STATE = {
   needs_you: "Needs you", running: "Working", handed_out: "Handed out", report_in: "Report in",
-  stopped: "Stopped", quiet: "No sign of life", done: "Done", abandoned: "Abandoned",
+  stopped: "Stopped", quiet: "No sign of life", done: "Done", done_unknown: "Done, verification unknown", not_verified: "Closed, not verified", abandoned: "Abandoned",
 };
 const ROLE = { designer: "Designer", architect: "Architect", builder: "Builder", reviewer: "Reviewer", tester: "Tester",
   security: "Security", ops: "Ops", arbiter: "Arbiter", pentest: "Pentest", done: "Done" };

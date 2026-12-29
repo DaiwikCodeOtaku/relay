@@ -146,7 +146,14 @@ Moves the task to a phase you name. At a gate this is your approval; `done` clos
 ```bash
 relay override add-max-length builder
 relay override add-max-length done --note "Accepted; the low is for a later task."
+relay override add-max-length done --unverified --note "The deadline moved; it can wait."
 ```
+
+`done` and `ops` need proof: Relay's own test run passed on the commit the checkout is on now, with nothing uncommitted, and every review the task needs judged that commit. When something is missing the command says what, and records nothing. `relay next` gets what Relay can get by itself.
+
+Going forward past a report that holds a high accepts that high. Only you can do that; in an agent's session it is refused.
+
+`--unverified` closes the task without proof. It is for you alone, needs a note, and goes with `done` only. The task then shows as **closed, not verified** everywhere, never as completed. It never opens Ops and cannot be reopened. It works when the checkout is gone or git fails.
 
 ### `relay send-back`
 
@@ -167,15 +174,16 @@ relay note add-max-length --note "Use argparse for the command line."
 
 ### `relay abort`
 
-Abandons the task. Nothing is deleted.
+Abandons the task. Nothing is deleted. Only you can: an agent's session is refused, and so is a command with no terminal (a scheduled job, or a one-line `ssh host relay ...`; use `ssh -t`).
 
 ```bash
 relay abort add-max-length
+relay abort add-max-length --note "The client dropped it."
 ```
 
 ### `relay resize`
 
-Changes the task's sizing either way. Only you lower one; a Reviewer or the Arbiter can only raise it. Needs a reason, and the SQLite ledger.
+Changes the task's sizing either way. Only you can make a task less risky; an agent's session is refused. A Reviewer or the Arbiter can only raise a sizing. Needs a reason, and the SQLite ledger.
 
 ```bash
 relay resize add-max-length --risky yes --reason "It now parses user input."
@@ -222,13 +230,19 @@ relay decide add-max-length move-to --step 3 --gate approval --to tester
 
 When code was committed after you signed it off, the card offers `approve-commit`: it records your approval of the commit the card names and goes on. It needs the `--seen` value the card prints, so a commit made since then is never the one approved.
 
+Three more choices appear only where they fit:
+
+- `accept-tests`: the task changed how it is tested, and that is all that is missing. The card shows the run, its commit and what changed. Accepting it and closing the task happen together, or neither does. Only you can.
+- `ask-again`: a review could not be acted on, so that role runs again.
+- `close-unverified`: the same as `override done --unverified`. It needs a note.
+
 `--seen FINGERPRINT` also refuses when the step's report, its test run or the commit is not what it was when the fingerprint was taken. The dashboard sends it.
 
 ## Setting up
 
 ### `relay register`
 
-Adds a repo to Relay's registry under an alias, and writes a `.relay.yaml` naming that alias into the repo if it has none. Commit that file.
+Adds a repo to Relay's registry under an alias, and writes a `.relay.yaml` naming that alias into the repo if it has none. It also drafts `.relay/profile.yaml` as `relay init` does, when the repo has none and Relay knows its test tool. It runs nothing and overwrites nothing. Check the test command, then commit both files.
 
 ```bash
 relay register ~/slugify --alias slugify
@@ -245,7 +259,7 @@ relay profile ~/slugify --json
 
 ### `relay doctor`
 
-Says whether this machine is fit to run Relay. It checks that Python is new enough and can read XML (test results are XML), that git and Claude Code are on the PATH, that the config loads, that the live version is whole and its role files are the installed ones, that every registered repository is still there, that the ledger's event chain is unbroken, and that each open task still has its checkout. It changes nothing. An `ERROR` makes it exit 1; a `WARN` does not. It does not start a role or run a project's tests.
+Says whether this machine is fit to run Relay. It checks that Python is new enough and can read XML (test results are XML), that git and Claude Code are on the PATH, that the config loads, that the live version is whole and its role files are the installed ones, that every registered repository is still there, that the ledger's event chain is unbroken, that each open task still has its checkout, and which projects have no test command, have one Relay may not be able to count, or name a test report. It changes nothing. An `ERROR` makes it exit 1; a `WARN` does not. It does not start a role or run a project's tests.
 
 ```bash
 relay doctor
@@ -312,7 +326,7 @@ relay audit --commit "$(git rev-parse HEAD)" --format json
 relay audit --exceptions
 ```
 
-The read-only SQL views are `v_change_audit`, `v_human_signoffs`, and `v_audit_exceptions`. Exceptions include overrides, logged follow-ups, and sign-offs or test results for a different commit from the last recorded checkout HEAD. The command leaves out an approval of a brief or a plan, which is not a sign-off on code; the SQL view counts it. Relay has no follow-up close event, so logged items stay open in this view. A missing commit or actor means unknown.
+The read-only SQL views are `v_change_audit`, `v_human_signoffs`, and `v_audit_exceptions`. Each row says how the task closed (`closed_as`) and, for a close without proof, why (`close_reason`). Exceptions include closes without proof, overrides, logged follow-ups, and sign-offs or test results for a different commit from the last recorded checkout HEAD. The command leaves out an approval of a brief or a plan, which is not a sign-off on code; the SQL view counts it. Relay has no follow-up close event, so logged items stay open in this view. A missing commit or actor means unknown.
 
 ### `relay approve`
 

@@ -186,6 +186,14 @@ EVENT_ARBITER_UNREADABLE = "arbiter_unreadable"
 # (finding_origin.py); get_history reads its `routed_as` onto the step.
 EVENT_FOLLOW_UPS_LOGGED = "follow_ups_logged"
 RECORDED_BY_RELAY = "relay"
+# A task closed as completed, went into Ops, or was closed by the owner
+# without proof: which of the three, and what it rested on. Written by
+# update_task, record_dispatch and close_unverified with the move itself, so
+# there is never one without the other. Read by release_record.
+EVENT_RELEASE_DECIDED = "release_decided"
+# The owner accepted a report that holds a high, to go on past it. Tied to
+# that report's own text. Read by door.
+EVENT_HIGH_ACCEPTED = "high_accepted"
 
 # -- Written only by migrate_legacy.py, when it imports a task from files.
 EVENT_MIGRATION_OVERRIDE = "migration_override"
@@ -217,6 +225,12 @@ class InvalidTransition(ValueError):
 class TaskAborted(Exception):
     """The owner aborted the task, so nothing may move it: a command that was
     already running when they did stops here, whatever it had read before."""
+
+
+class NotProven(Exception):
+    """A task was about to close as completed or go into Ops without the
+    proof that needs: Relay's own passing run on the commit the checkout
+    holds, and every review it needs of that commit. Nothing was saved."""
 
 
 class CheckoutMoved(Exception):
@@ -937,11 +951,14 @@ def create_task(conn: sqlite3.Connection, task_id: str, *, repo: str | None = No
 def update_task(conn: sqlite3.Connection, task_id: str, *, status: str | None,
                 current_phase: str | None, next_step: int | None, updated: str | None,
                 deploy_intent: bool, repo: str | None, worktree_path: str | None,
-                branch: str | None, base: str | None) -> None:
+                branch: str | None, base: str | None, proof: Proof | None = None) -> None:
     """Write the task row's own fields: what save_run_state() saves. A None
     status, phase or next step keeps the stored one; `updated` defaults to
     now. A state_saved event is written only when the status or the current
     phase actually changes, with both as [before, after].
+
+    Closing the task as completed needs `proof` (door.py), which is looked
+    at again here; it is recorded with the close. Without it, NotProven.
 
     Steps, verdicts and retries are not task fields and are never written
     here: each has its own call (record_dispatch, record_verdict,
@@ -961,6 +978,11 @@ def update_task(conn: sqlite3.Connection, task_id: str, *, status: str | None,
         if before["status"] == "abandoned" and after_status != "abandoned":
             raise TaskAborted(task_id)
         after_phase = current_phase or before["current_phase"]
+        closing = after_status == "completed" and before["status"] != "completed"
+        if closing:
+            _require_proof(conn, task_id, proof, RELEASE_COMPLETED, worktree_path)
+        if after_phase == "ops" and before["current_phase"] != "ops" and _latest_phase(conn, task_id) != "ops":
+            raise NotProven(f"{task_id} cannot go into Ops by a save; Ops starts only as a step with proof.")
         conn.execute(
             """UPDATE tasks SET repo=?, updated=?, status=?, current_phase=?,
                    next_step=?, deploy_intent=?, worktree_path=?, branch=?, base=?
@@ -977,6 +999,171 @@ def update_task(conn: sqlite3.Connection, task_id: str, *, status: str | None,
             "INSERT INTO events (task_id, event_type, phase, payload, timestamp) VALUES (?,?,?,?,?)",
             (task_id, EVENT_STATE_SAVED, after_phase, payload, when),
         )
+        if closing:  # after the save's event, so a later save is seen to have moved the task on
+            _record_release(conn, task_id, proof.decision, proof.record, phase=after_phase, when=when)
+
+
+# ---------------------------------------------------------------------------
+# Closing as completed and opening Ops: only with proof
+# ---------------------------------------------------------------------------
+
+RELEASE_COMPLETED = "completed"
+RELEASE_OPS = "ops"
+RELEASE_UNVERIFIED = "closed_unverified"
+_MOVES = {RELEASE_COMPLETED: "close as completed", RELEASE_OPS: "go into Ops"}
+
+
+class Proof(NamedTuple):
+    """What door.py found when it let a task close or go into Ops: the
+    commit, and the id of Relay's own test run on it. `record` is what the
+    release_decided event keeps. The ledger looks at both again in the
+    transaction that makes the move, so nothing can change in between."""
+    decision: str
+    commit: str
+    run_event: int
+    record: dict
+
+
+def _latest_phase(conn: sqlite3.Connection, task_id: str) -> str | None:
+    row = conn.execute("SELECT phase FROM steps WHERE task_id=? ORDER BY step DESC LIMIT 1", (task_id,)).fetchone()
+    return row["phase"] if row else None
+
+
+def _require_proof(conn: sqlite3.Connection, task_id: str, proof: Proof | None, decision: str,
+                   worktree_path: str | None) -> None:
+    """Raise NotProven unless the proof is for this move and still holds."""
+    move = _MOVES[decision]
+    if not isinstance(proof, Proof) or proof.decision != decision:
+        raise NotProven(f"{task_id} cannot {move} without Relay's proof for it.")
+    run = conn.execute("SELECT id, payload FROM events WHERE task_id=? AND event_type=? ORDER BY id DESC LIMIT 1",
+                       (task_id, EVENT_TEST_RUN)).fetchone()
+    details = _event_payload(task_id, EVENT_TEST_RUN, run["payload"] or "null") if run else None
+    if (run is None or run["id"] != proof.run_event or not isinstance(details, dict)
+            or details.get("outcome") != "passed" or details.get("commit") != proof.commit
+            or not isinstance(details.get("tests_run"), int) or details["tests_run"] < 1):
+        raise NotProven(f"{task_id} cannot {move}: Relay's latest test run is not a pass on {proof.commit[:12]}.")
+    if audit_ledger.current_head(worktree_path) != proof.commit:
+        raise NotProven(f"{task_id} cannot {move}: the checkout is no longer on {proof.commit[:12]}.")
+    if not audit_ledger.nothing_uncommitted(worktree_path):
+        raise NotProven(f"{task_id} cannot {move}: the checkout has uncommitted changes, or git could not say.")
+
+
+def _record_release(conn: sqlite3.Connection, task_id: str, decision: str, record: dict, *,
+                    phase: str | None, when: str, step: int | None = None) -> None:
+    head, actor = audit_ledger.capture(conn, task_id)
+    if decision != RELEASE_UNVERIFIED and head != record.get("commit"):
+        raise NotProven(f"{task_id} cannot {_MOVES[decision]}: the checkout moved off "
+                        f"{str(record.get('commit'))[:12]} while this was being recorded.")
+    conn.execute(
+        "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp, head_sha, actor) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (task_id, EVENT_RELEASE_DECIDED, phase, step, json.dumps({**record, "decision": decision}), when,
+         head, actor))
+
+
+# An older Relay does not know a close without proof and could move the task
+# on again. The ledger itself keeps it closed, whichever program writes.
+_KEEP_CLOSED_TRIGGER = f"""CREATE TRIGGER IF NOT EXISTS keep_unverified_close
+    BEFORE UPDATE OF status ON tasks
+    WHEN OLD.status='abandoned' AND NEW.status<>'abandoned' AND EXISTS (
+        SELECT 1 FROM events WHERE task_id=OLD.task_id AND event_type='{EVENT_RELEASE_DECIDED}'
+            AND json_extract(CASE WHEN json_valid(payload) THEN payload END,'$.decision')='{RELEASE_UNVERIFIED}')
+    BEGIN SELECT RAISE(ABORT, 'this task was closed without proof, and stays closed'); END"""
+
+
+def close_unverified(conn: sqlite3.Connection, task_id: str, record: dict) -> None:
+    """The owner closes a task without proof. It is stored as abandoned,
+    with what was missing in its release_decided event, and nothing can
+    move it again. It closes only: it is no approval, and never opens Ops."""
+    when = _now()
+    with transaction(conn):
+        before = conn.execute("SELECT status, current_phase FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if before is None:
+            raise ValueError(f"no such task: {task_id}")
+        if before["status"] == "abandoned":
+            raise TaskAborted(task_id)
+        if before["status"] == "completed":
+            raise ValueError(f"task {task_id} is already completed")
+        conn.execute("UPDATE tasks SET status='abandoned', updated=? WHERE task_id=?", (when, task_id))
+        phase = before["current_phase"]
+        conn.execute(
+            "INSERT INTO events (task_id, event_type, phase, payload, timestamp) VALUES (?,?,?,?,?)",
+            (task_id, EVENT_STATE_SAVED, phase,
+             json.dumps({"status": [before["status"], "abandoned"], "current_phase": [phase, phase]}), when))
+        keep_closed_unverified(conn, task_id, record, phase=phase, when=when)
+
+
+def keep_closed_unverified(conn: sqlite3.Connection, task_id: str, record: dict, *,
+                           phase: str | None, when: str) -> None:
+    """Record why a closed task was closed without proof, and have the
+    ledger keep it closed. Both land with the caller's transaction."""
+    with transaction(conn):
+        _record_release(conn, task_id, RELEASE_UNVERIFIED, record, phase=phase, when=when)
+        conn.execute(_KEEP_CLOSED_TRIGGER)
+
+
+def _commit_column(conn: sqlite3.Connection, table: str) -> str:
+    """How to select the commit a row was written at. A ledger whose upgrade
+    is still held back, which can only be read, has no such column yet.
+    (No PRAGMA: a guarded read-only connection refuses them.)"""
+    has_one = any(column[0] == "head_sha" for column in conn.execute(f"SELECT * FROM {table} LIMIT 0").description)
+    return "head_sha" if has_one else "NULL AS head_sha"
+
+
+def events_with_commits(conn: sqlite3.Connection, task_id: str, *event_types: str) -> list[dict]:
+    """A task's events of these types, oldest first, with each one's id and
+    the commit the checkout was on when it was written."""
+    marks = ",".join("?" * len(event_types))
+    return [{"id": row["id"], "event_type": row["event_type"], "phase": row["phase"], "step": row["step"],
+             "verdict": row["verdict"], "commit": row["head_sha"], "timestamp": row["timestamp"],
+             "payload": _event_payload(task_id, row["event_type"], row["payload"]) if row["payload"] else {}}
+            for row in conn.execute(
+                f"SELECT id, event_type, phase, step, verdict, payload, {_commit_column(conn, 'events')}, timestamp FROM events "
+                f"WHERE task_id=? AND event_type IN ({marks}) ORDER BY id", (task_id, *event_types))]
+
+
+def steps_with_commits(conn: sqlite3.Connection, task_id: str) -> list[dict]:
+    """A task's steps in order, each with its report's name and the commit
+    the checkout was on when the step was handed out."""
+    return [{"step": row["step"], "phase": row["phase"], "verdict": row["verdict"],
+             "report": row["artifact_filename"], "commit": row["head_sha"]}
+            for row in conn.execute(f"SELECT step, phase, verdict, artifact_filename, {_commit_column(conn, 'steps')} FROM steps "
+                                    "WHERE task_id=? ORDER BY step", (task_id,))]
+
+
+def release_events(conn: sqlite3.Connection) -> dict[str, tuple[dict | None, bool]]:
+    """For each task with one: its latest release_decided event ({decision,
+    timestamp, commit, ...}, None when its payload is not readable), and
+    whether the task was moved again after it."""
+    found = {}
+    for row in conn.execute(
+            f"""SELECT e.task_id, e.payload, e.timestamp, {_commit_column(conn, 'events')}, EXISTS (
+                    SELECT 1 FROM events later WHERE later.task_id=e.task_id AND later.id>e.id
+                        AND later.event_type IN ('{EVENT_STATE_SAVED}','{EVENT_VERDICT_RECORDED}')) AS moved
+                FROM events e WHERE e.id IN (SELECT max(id) FROM events WHERE event_type='{EVENT_RELEASE_DECIDED}'
+                    GROUP BY task_id)"""):
+        try:
+            payload = json.loads(row["payload"] or "null")
+        except (ValueError, RecursionError):
+            payload = None
+        details = ({"commit": row["head_sha"], **payload, "timestamp": row["timestamp"]}
+                   if isinstance(payload, dict) else None)
+        found[row["task_id"]] = (details, bool(row["moved"]))
+    return found
+
+
+def record_high_accepted(conn: sqlite3.Connection, task_id: str, *, phase: str, step: int,
+                         report: str, report_sha256: str, findings: list[str], next_phase: str,
+                         session: dict) -> None:
+    """Record that the owner went on past a report that holds a high."""
+    with transaction(conn):
+        head, actor = audit_ledger.capture(conn, task_id)
+        conn.execute(
+            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp, head_sha, actor) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, EVENT_HIGH_ACCEPTED, phase, step,
+             json.dumps({"report": report, "report_sha256": report_sha256, "findings": findings,
+                         "next_phase": next_phase, "session": session}), _now(), head, actor))
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> dict | None:
@@ -1252,22 +1439,33 @@ def _require_phase(phase: str) -> None:
 
 
 def record_dispatch(conn: sqlite3.Connection, task_id: str, *, phase: str, step: int,
-                    artifact_filename: str, created_at: str, task_dir: Path | None = None) -> None:
+                    artifact_filename: str, created_at: str, task_dir: Path | None = None,
+                    proof: Proof | None = None) -> None:
     """Record that a step was started: its phase, its number, and the report
     file its agent was told to write, exactly as the prompt named it. The
     verdict is not known yet (NULL). With task_dir, the report's hash is
-    stored if the file is already there. A step number used twice raises."""
+    stored if the file is already there. A step number used twice raises.
+    A step of Ops needs `proof`, as update_task says of a close."""
     _require_phase(phase)
     content_hash = _hash_file(task_dir / artifact_filename) if task_dir is not None else None
     with transaction(conn):
         if conn.execute("SELECT 1 FROM tasks WHERE task_id=? AND status='abandoned'", (task_id,)).fetchone():
             raise TaskAborted(task_id)
+        if phase == "ops":
+            _require_proof(conn, task_id, proof, RELEASE_OPS, _checkout_of(conn, task_id))
         head, actor = audit_ledger.capture(conn, task_id)
         conn.execute(
             """INSERT INTO steps (task_id, step, phase, verdict, artifact_filename,
                    content_hash, created_at, head_sha, actor) VALUES (?,?,?,NULL,?,?,?,?,?)""",
             (task_id, step, phase, artifact_filename, content_hash, created_at, head, actor),
         )
+        if phase == "ops":
+            _record_release(conn, task_id, RELEASE_OPS, proof.record, phase=phase, step=step, when=_now())
+
+
+def _checkout_of(conn: sqlite3.Connection, task_id: str) -> str | None:
+    row = conn.execute("SELECT worktree_path FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    return row[0] if row else None
 
 
 def record_verdict(conn: sqlite3.Connection, task_id: str, *, step: int, phase: str,
@@ -1334,7 +1532,11 @@ _SIGN_OFF = f"""SELECT t.worktree_path, a.id, a.head_sha, t.last_head_sha
 # The view is part of the ledger's version, so what reads it puts the sign-off in its place here.
 AUDIT_EXCEPTIONS = f"""(SELECT task_id, kind, event_id, detail FROM v_audit_exceptions WHERE kind<>'stale_approval'
     UNION ALL SELECT t.task_id, 'stale_approval', a.id, a.head_sha
-    FROM tasks t JOIN events a ON a.id={_SIGN_OFF_EVENT} WHERE a.head_sha<>t.last_head_sha)"""
+    FROM tasks t JOIN events a ON a.id={_SIGN_OFF_EVENT} WHERE a.head_sha<>t.last_head_sha
+    UNION ALL SELECT e.task_id, '{RELEASE_UNVERIFIED}', e.id,
+        json_extract(CASE WHEN json_valid(e.payload) THEN e.payload END,'$.reason')
+    FROM events e JOIN tasks t USING(task_id) WHERE t.status='abandoned' AND e.event_type='{EVENT_RELEASE_DECIDED}'
+        AND json_extract(CASE WHEN json_valid(e.payload) THEN e.payload END,'$.decision')='{RELEASE_UNVERIFIED}')"""
 
 
 def _refusal_words(task_id, approved, head, path=None) -> str:
@@ -1460,7 +1662,8 @@ def record_test_command_accepted(conn: sqlite3.Connection, task_id: str, *, phas
                                  step: int | None, command: str, test_report: str | None,
                                  commit: str | None, harness_digest: str | None = None,
                                  tests_run: int | None = None,
-                                 harness_unchecked_at: str | None = None) -> None:
+                                 harness_unchecked_at: str | None = None,
+                                 run_event: int | None = None, session: dict | None = None) -> None:
     """Record that the owner accepted what a passing test run flagged: a
     test command the task's base branch does not have, and, when the run
     flagged them, its changed harness files (by digest), its number of
@@ -1474,6 +1677,8 @@ def record_test_command_accepted(conn: sqlite3.Connection, task_id: str, *, phas
         accepted["tests_run"] = tests_run
     if harness_unchecked_at is not None:
         accepted["harness_unchecked_at"] = harness_unchecked_at
+    if run_event is not None:  # the exact run shown, and the session it was accepted from (door.py)
+        accepted["run_event"], accepted["session"] = run_event, session
     payload = json.dumps(accepted)
     with transaction(conn):
         conn.execute(
@@ -1506,18 +1711,25 @@ def record_slept_during_step(conn: sqlite3.Connection, task_id: str, *, phase: s
 
 
 def record_step_resumed(conn: sqlite3.Connection, task_id: str, *, phase: str, step: int,
-                        auto: bool) -> None:
+                        auto: bool, proof: Proof | None = None) -> None:
     """Record that a step still open was handed to its role from its kept
-    prompt. `agent_session` is written as record_approval writes it."""
+    prompt, and the commit it was handed on. `agent_session` is written as
+    record_approval writes it. A step of Ops needs `proof`."""
     details = {"auto": auto}
     session = audit_ledger.agent_session()
     if session:
         details["agent_session"] = session
     with transaction(conn):
+        if phase == "ops":
+            _require_proof(conn, task_id, proof, RELEASE_OPS, _checkout_of(conn, task_id))
+        head, actor = audit_ledger.capture(conn, task_id)
         conn.execute(
-            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",
-            (task_id, EVENT_STEP_RESUMED, phase, step, json.dumps(details), _now()),
+            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp, head_sha, actor) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, EVENT_STEP_RESUMED, phase, step, json.dumps(details), _now(), head, actor),
         )
+        if phase == "ops":
+            _record_release(conn, task_id, RELEASE_OPS, proof.record, phase=phase, step=step, when=_now())
 
 
 def record_role_ended(conn: sqlite3.Connection, task_id: str, *, phase: str, step: int,
@@ -1793,7 +2005,28 @@ def generate_run_yaml(conn: sqlite3.Connection, task_id: str) -> str:
         "retries": state["retries"],
         "history": state["history"],
     }
+    closed = unverified_close(conn, task_id, state["status"])
+    if closed is not None:
+        # The status stays `abandoned`, which every Relay reads. The key is what
+        # a rebuild from these files needs to keep the task closed.
+        ordered[UNVERIFIED_KEY] = closed
     return _dump_yaml(ordered) + "\n"
+
+
+UNVERIFIED_KEY = "closed_unverified"
+
+
+def unverified_close(conn: sqlite3.Connection, task_id: str, status: str) -> dict | None:
+    """What a close without proof recorded, or None when the task was not
+    closed that way."""
+    if status != "abandoned":
+        return None
+    for event in reversed(events_with_commits(conn, task_id, EVENT_RELEASE_DECIDED)):
+        details = event["payload"]
+        if isinstance(details, dict) and details.get("decision") == RELEASE_UNVERIFIED:
+            return {**{key: value for key, value in details.items() if key != "decision"},
+                    "at": details.get("at") or event["timestamp"]}
+    return None
 
 
 def write_projection(conn: sqlite3.Connection, task_id: str, task_dir: Path) -> Path:

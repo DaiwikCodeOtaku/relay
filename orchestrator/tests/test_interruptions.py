@@ -62,14 +62,16 @@ def test_an_abort_while_the_tests_run_is_final(made):
     go = made.root / "go"
     folder = made.repos / "slugify"
     (folder / ".relay" / "profile.yaml").write_text(
-        f"schema_version: 1\ncommands:\n  test: touch '{made.root}/begun'; while [ ! -e '{go}' ]; do sleep 0.05; done\n")
+        f"schema_version: 1\ncommands:\n  test: touch '{made.root}/begun'; while [ ! -e '{go}' ]; do sleep 0.05; done; echo 1 passed in 0.1s\n")
     made.git(folder, "commit", "--quiet", "--all", "--message", "tests that wait")
     made.new_task(TASKS[FIX], "--start")
     run = start_in_background(made, "run", FIX)
-    wait_until((made.root / "begun").exists)
-    made.relay("abort", FIX)
-    go.touch()
-    said, _ = run.communicate(timeout=30)
+    try:
+        wait_until((made.root / "begun").exists)
+        made.relay("abort", FIX)
+    finally:
+        go.touch()                    # the waiting test command ends, however this test does
+        said, _ = run.communicate(timeout=30)
     assert run.returncode == 1 and "was aborted while this command was working on it" in said
     status = made.status(FIX)
     assert status["task"]["status"] == "abandoned"

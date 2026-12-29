@@ -38,7 +38,7 @@ from tests.sizing_fixtures import (  # noqa: F401  (launched and worktree are fi
     KEEP, at_the_reviewer, built, change, changes, gate_of, launched, next_, phase_now, report,
     start, worktree,
 )
-from tests.walk_fixtures import config, events_of_type  # noqa: F401  (config is a fixture)
+from tests.walk_fixtures import config, events_of_type, walk_to_a_close  # noqa: F401  (config is a fixture)
 
 CLI = settings._CLI_CMD
 
@@ -109,18 +109,18 @@ def test_the_unanswered_gate_shows_the_run_it_would_accept(
     """The unanswered gate prints the approval gate's lines for a run that
     awaits the owner, and an override from it accepts nothing it did not print."""
     at_the_reviewer("run-shown", config, worktree)
-    write_profile(worktree, "true && true")
+    write_profile(worktree, "echo 2 passed in 0.1s")
     commit_all(worktree, "change the test command")
     report("run-shown", config, "approved")
     capsys.readouterr()
     next_("run-shown", config)
     out = capsys.readouterr().out
     assert gate_of("run-shown", config)["kind"] == routing.GATE_RISK_UNANSWERED
-    assert "This task changed how the repo is tested. The passing run used:\n    true && true\n" in out
+    assert "This task changed how the repo is tested. The passing run used:\n    echo 2 passed in 0.1s\n" in out
     assert commands.cmd_override("run-shown", "tester", config=config) == 0
     accepted = [event["payload"]["command"]
                 for event in events_of_type("run-shown", db.EVENT_TEST_COMMAND_ACCEPTED)]
-    assert accepted == ["true && true"]
+    assert accepted == ["echo 2 passed in 0.1s"]
     assert all(f"    {command}\n" in out for command in accepted)
 
 
@@ -240,7 +240,7 @@ def test_changes_requested_with_a_raise_sends_back_then_approval_goes_to_the_tes
     assert phase_now("again", config) == "tester"
 
 
-def test_after_a_risky_raise_no_tests_no_longer_stops_for_the_owner(config, worktree, launched):
+def test_no_tests_stops_for_the_owner_after_a_risky_raise_too(config, worktree, launched):
     at_the_reviewer("no-tests", config, worktree)
     not_run = {"outcome": "not_run", "reason": "no test command"}
     state = run_state.load_run_state("no-tests", config)
@@ -251,7 +251,7 @@ def test_after_a_risky_raise_no_tests_no_longer_stops_for_the_owner(config, work
     next_("no-tests", config)
     after = routing.decide_routing(state, "builder", "ready-for-review", config,
                                    sizing=sizing.read_sizing("no-tests", config), test_run=not_run)
-    assert (after.outcome, after.next_phase) == (routing.ROUTE_ADVANCE, "reviewer")
+    assert (after.outcome, after.next_phase) == (routing.ROUTE_OWNER_GATE, "reviewer")
 
 
 def test_a_lowering_in_a_report_is_refused_and_noted(config, worktree, launched):
@@ -496,6 +496,10 @@ def test_owner_lower(config, worktree, launched, capsys):
     # so the Reviewer must answer the hint again.
     report("lowered", config, "approved", **KEEP)
     next_("lowered", config)
+    # The Tester's last word is a fail nobody accepted, so it is asked again.
+    assert phase_now("lowered", config) == "tester"
+    report("lowered", config, "pass")
+    next_("lowered", config)
     status = read_api.status_payload("lowered", config)
     assert status["task"]["status"] == "completed"
     assert [(entry["phase"], entry["verdict"]) for entry in status["history"]][2] == ("tester", "fail")
@@ -526,7 +530,7 @@ def test_resize_refusals(config, worktree, launched, capsys, case, size, risky, 
     if case != "unknown":
         start(case, config, None)
     if case == "closed":
-        assert commands.cmd_override(case, "done", config) == 0
+        walk_to_a_close(case, config)
     if case == "aborted":
         assert commands.cmd_abort(case, config) == 0
     sized_before = len(events_of_type(case, db.EVENT_SIZED)) if case != "unknown" else 0
@@ -659,7 +663,7 @@ def test_status_json_has_sizing_history_hint_and_judgments(config, worktree, lau
     report("shown", config, "approved", sizing="raise", risky="yes", sizing_reason="Login.")
     next_("shown", config)
     status = read_api.status_payload("shown", config)
-    assert status["schema_version"] == 5
+    assert status["schema_version"] == 6
     assert status["sizing"] == {"size": "fix", "risky": True, "deploy": False, "note": None}
     assert [(entry["trigger"], entry["risky"]) for entry in status["sizing_history"]] == [
         ({"by": "start", "step": None}, False), ({"by": "reviewer", "step": 2}, True)]

@@ -347,7 +347,9 @@ class TestTheLedger:
             "test_command_accepted", "slept_during_step", "owner_note", "verdict_recorded",
             # Written at start since 2026-11-07. The installed version reads events
             # only by the types it asks for, so it passes over this one.
-            "sized"}
+            "sized",
+            # Written at start and before a step since 2026-11-21, for a task with a checkout.
+            "base_confirmed"}
         # Written by the Arbiter's steps since 2026-11-20. The installed version
         # reads events only by the types it asks for, so it passes over these.
         # (It cannot save a task that holds an Arbiter step at all: a known
@@ -598,11 +600,11 @@ class TestWhatTheOwnerReads:
         automatic_rounds("json", config, 1)
         status = read_api.status_payload("json", config)
         assert (status["schema_version"], status["retries"], status["max_retries"]) == (
-            5, {"builder": 1, "reviewer": 0}, 3)
+            6, {"builder": 1, "reviewer": 0}, 3)
         send_back_at_the_gate("json", config)
         status = read_api.status_payload("json", config)
         assert (status["schema_version"], status["retries"], status["max_retries"]) == (
-            5, {"builder": 0, "reviewer": 0}, 3)
+            6, {"builder": 0, "reviewer": 0}, 3)
 
     def test_gate_check_at_the_limit_offers_send_back_before_and_after_the_stop(self, config):
         config["max_retries"] = 1

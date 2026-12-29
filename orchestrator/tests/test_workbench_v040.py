@@ -20,6 +20,7 @@ import running
 import settings
 import worktrees_view
 from tests.demo_fixtures import TASKS, Dashboard, workspace
+from version import VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +227,7 @@ def test_hub_banner_counts_and_setup_installer(tmp_path, monkeypatch, capsys):
     # Freshly started task has not reached an owner gate yet -> 0 waiting, 1 in flight
     assert hub_cli.run_hub(["--banner-only"]) == 0
     out_before = capsys.readouterr().out
-    assert "HUB v0.4.0" in out_before
+    assert f"HUB v{VERSION}" in out_before
     assert "Fleet:" in out_before
     assert "1 total, 0 waiting on you, 1 in flight" in out_before
 

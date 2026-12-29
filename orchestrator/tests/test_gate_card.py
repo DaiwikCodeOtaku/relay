@@ -399,7 +399,7 @@ def test_accept_and_log_records_the_findings_and_moves_on_at_a_standing_gate(con
     task_at("t", config, UP_TO_REVIEW)
     finish_step("t", config, "approved_with_warnings")
     report = settings.TASKS_DIR / "t" / "04-reviewer.md"
-    report.write_text(report.read_text().replace("Body.\n", RATED_REVIEW))
+    report.write_text(report.read_text().split("Body.\n")[0] + RATED_REVIEW)
     stand_at_the_gate("t", config)
     assert "accept-and-log" in offered_names("t", config)
     assert commands.cmd_decide("t", "accept-and-log", 4, "approval", None, None, config) == 0

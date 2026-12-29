@@ -89,6 +89,9 @@ def test_the_card_approves_only_the_commit_it_showed(feature):
     command = card_command(made, task, "approve-commit")
     commit(made, task, "one more")
     assert "something changed since you looked" in made.relay(*command, may_fail=True)
+    made.relay("run", task)                     # the new commit is tested and reviewed first
+    assert made.status(task)["gate"]["kind"] == "approval_outdated"
+    command = card_command(made, task, "approve-commit")
     bare = command[:command.index("--seen")]
     assert "needs the --seen" in made.relay(*bare, may_fail=True)
     assert made.status(task)["task"]["status"] == "in_progress"
@@ -145,7 +148,10 @@ def test_the_arbiters_way_to_close_opens_once_the_new_code_is_approved(tmp_path)
     made.relay(*card_command(made, task, "approve-commit"))
     status = made.status(task)
     assert status["gate"]["kind"] == "arbiter_escalation" and "outdated_approval" not in status["gate"]
-    made.relay(*card_command(made, task, closing))
+    # The approval is settled. What is left is what any close needs: the roles that have not judged this commit.
+    assert "the Tester has not reviewed" in made.relay(*card_command(made, task, closing), may_fail=True)
+    made.relay("override", task, "tester")
+    made.relay("run", task)
     assert made.status(task)["task"]["status"] == "completed"
     assert "stale_approval" not in made.relay("audit", "--exceptions")
 
@@ -154,11 +160,10 @@ def test_the_overview_notices_a_commit(feature):
     """A commit after a sign-off changes nothing in Relay's own files."""
     made, task = feature
     outdated(made, task)
-    made.relay("approve", task)
     with Dashboard(made) as dashboard:
-        assert dashboard.state(task) == "report_in"
-        commit(made, task, "by hand")
         assert dashboard.state(task) == "needs_you"
+        commit(made, task, "by hand")
+        assert dashboard.state(task) == "report_in"     # the Reviewer has the new commit to look at first
 
 
 def test_a_move_on_that_would_close_waits_for_the_new_code():

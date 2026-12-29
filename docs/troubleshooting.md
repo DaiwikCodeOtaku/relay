@@ -14,6 +14,11 @@ Start with `relay doctor`. It checks Python, git, Claude Code, the config, the i
 | `Not committed: ...` | The checkout has changes no commit holds | Commit them, or add generated files to `.gitignore` |
 | `relay` is already working on this task | Another command holds it | Wait for it, or `relay stop <task>` |
 | `The code changed after you approved it` | A commit landed after your sign-off on the code, so that sign-off no longer covers it | Look at what changed, then `relay approve <task>`, or decide **approve-commit** on the card |
+| `The task cannot close as verified: ...` | Something the close needs is missing. The line says what | `relay next <task>` gets the tests or a review. Otherwise do what the card says, or close it without proof: `relay override <task> done --unverified --note "why"` |
+| `The tests exited cleanly, but Relay could not tell how many ran` | No `test_report` in the profile, and no summary Relay knows | Name a JUnit report in `.relay/profile.yaml` (`docs/profile.md`), on the base branch too |
+| `Only the owner can ...` in your own terminal | An agent's tool started that terminal, or there is none | Open a terminal of your own, or use `ssh -t` |
+| A task shows **verification unknown** | It closed before Relay checked this, or an older Relay closed it | Nothing. Relay does not guess |
+| `relay rollback` refuses an old version | That version can reopen a task you closed without proof | Roll back to 0.3.0 or later |
 | The Builder keeps being sent back | The same problem comes round again | Decide **send back** with a note that says what to do differently, or move the task to the Architect |
 | `This page has no key` | The dashboard was restarted | Open the address the new one printed |
 | A role runs past two hours | Its time limit | Raise `agent_timeout_seconds`, or make the task smaller |

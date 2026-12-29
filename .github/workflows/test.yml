@@ -19,6 +19,8 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # some tests run the released versions, from their tags
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5

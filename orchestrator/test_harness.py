@@ -40,6 +40,8 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Callable
 
+import audit_ledger
+
 # Test runner configuration, by file name (rule c).
 DEFAULT_RUNNER_CONFIG = (
     "conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg",
@@ -79,7 +81,7 @@ class HarnessUnreadable(Exception):
 
 
 def _git(worktree: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=worktree, capture_output=True)
+    return subprocess.run(["git", *args], cwd=worktree, env=audit_ledger.git_environment(), capture_output=True)
 
 
 def _nul_separated(output: bytes) -> list[str]:
