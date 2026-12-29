@@ -40,6 +40,7 @@ def test_the_owner_can_always_close_unverified(in_work, config, monkeypatch, bro
     elif broken == "no git":
         monkeypatch.setenv("PATH", "/nowhere")
     elif broken == "a stale approval":
+        monkeypatch.setenv("RELAY_ACTOR", "Test Owner")   # a build machine has no Git identity
         assert audit.approve(settings.get_db_connection(), T) is None
         in_work.commit()
     elif broken == "uncommitted work":

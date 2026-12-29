@@ -126,6 +126,7 @@ def test_the_ledger_refuses_an_ops_step_without_proof(ready, config):
 def test_a_moved_commit_undoes_the_whole_decision(project, config, monkeypatch):
     """approve-commit saves a sign-off, the note and the move together. HEAD
     moves after the first check: none of the three is left."""
+    monkeypatch.setenv("RELAY_ACTOR", "Test Owner")   # a build machine has no Git identity
     project.start(risky="no").built()
     assert audit.approve(settings.get_db_connection(), T) is None
     project.commit()
