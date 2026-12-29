@@ -8,13 +8,13 @@
 
 <p align="center">
   <a href="https://github.com/netdevjamie/relay/actions/workflows/test.yml"><img alt="tests" src="https://github.com/netdevjamie/relay/actions/workflows/test.yml/badge.svg"></a>
-  <a href="CHANGELOG.md"><img alt="version: 0.4.0" src="https://img.shields.io/badge/release-v0.4.0-f97316.svg"></a>
+  <a href="CHANGELOG.md"><img alt="version: 0.5.0" src="https://img.shields.io/badge/release-v0.5.0-f97316.svg"></a>
   <a href="https://www.python.org/downloads/"><img alt="python: 3.11+" src="https://img.shields.io/badge/python-3.11%2B-blue.svg"></a>
   <img alt="dependencies: PyYAML" src="https://img.shields.io/badge/deps-PyYAML%20only-22c55e.svg">
   <a href="LICENSE"><img alt="license: MIT" src="https://img.shields.io/badge/license-MIT-64748b.svg"></a>
 </p>
 
-> **Known issue in 0.4.0:** a task can be marked completed without passing tests on its final code. The fix is on the default branch and not yet in a release. On 0.4.0, run your tests yourself before you merge or release. [Details and workaround](https://github.com/netdevjamie/relay/issues/7)
+> **On 0.4.0?** It could mark a task completed without passing tests on its final code. 0.5.0 fixes that. Update with `git pull` and `./setup.sh`. [Details](https://github.com/netdevjamie/relay/issues/7)
 
 ```text
 RELAY(1)                    Local Agent Orchestrator                   RELAY(1)
@@ -50,7 +50,7 @@ Relay routes a task across isolated git worktrees and distinct roles (**Designer
 █▀▀▄ █▀▀ █   █▀▀█ █  █
 █▄▄▀ █▀▀ █   █▄▄█ █▄▄█
 ▀  ▀ ▀▀▀ ▀▀▀ ▀  ▀ ▄▄▄█
-HUB v0.4.0  (~/Projects/.relay)
+HUB v0.5.0  (~/Projects/.relay)
 Fleet: ● claude  ● codex  ● agy  ● grok
 Tasks: 8 total, 2 waiting on you, 1 in flight
 ```

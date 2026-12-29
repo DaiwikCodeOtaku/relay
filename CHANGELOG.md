@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 Fixes the known issue in 0.4.0 ([#7](https://github.com/netdevjamie/relay/issues/7)): a task could be marked completed without passing tests on its final code, or with a problem still listed in a report.
 
