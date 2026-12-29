@@ -2,6 +2,10 @@
 
 ## 0.4.0
 
+### Known issue
+
+- A task can be marked completed without passing tests on its final code, or with a problem still listed in its test or security report. Run your tests yourself before you merge or release. See [#7](https://github.com/netdevjamie/relay/issues/7).
+
 ### Added
 
 - **Multi-model role adapters (`orchestrator/providers.py`).** Assign any role in `~/Projects/.relay/config.yaml` to `claude` (default), `codex` (sandboxed `-s read-only -o <artifact>` on review/security/arbiter/plan roles, `--ignore-user-config --ignore-rules`, branch-scoped `.codex/` guard), `agy`, `grok`, or a `custom` argv template (resolved strictly against absolute `PATH` entries). Every step records its `provider`, `model`, and enforced `sandbox` in SQLite v2 events (including adopted parallel Security runs), and non-Claude providers always receive `RELAY_SESSION` so agent-launched commands are never recorded as owner sign-offs.

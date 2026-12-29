@@ -14,6 +14,8 @@
   <a href="LICENSE"><img alt="license: MIT" src="https://img.shields.io/badge/license-MIT-64748b.svg"></a>
 </p>
 
+> **Known issue in 0.4.0:** a task can be marked completed without passing tests on its final code. Until a fix ships, run your tests yourself before you merge or release. [Details and workaround](https://github.com/netdevjamie/relay/issues/7)
+
 ```text
 RELAY(1)                    Local Agent Orchestrator                   RELAY(1)
 ```
