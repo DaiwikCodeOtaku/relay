@@ -27,6 +27,7 @@ import settings
 import sizing
 import task_lock
 from settings import _CLI_CMD
+from printable import printable
 
 PROFILE = Path(".relay") / "profile.yaml"
 WORKTREES = "worktrees"
@@ -70,18 +71,25 @@ def _python_tests(repo: Path) -> Guess | None:
     for name in ("pytest.ini", "conftest.py"):
         if (repo / name).exists():
             return Guess("python3 -m pytest -q", f"there is a {name}")
+
     for name in ("pyproject.toml", "setup.cfg", "tox.ini", "requirements-dev.txt", "requirements.txt"):
         if "pytest" in _text(repo / name):
             return Guess("python3 -m pytest -q", f"{name} mentions pytest")
+
     beside = sorted(repo.glob("test_*.py"))
     if beside:
-        return Guess("python3 -m unittest -q", f"{beside[0].name} is a Python test file")
+        return Guess(
+            "python3 -m unittest -q",
+            f"{printable(beside[0].name)} is a Python test file",
+        )
+
     if not any(repo.glob("tests/test_*.py")):
         return None
+
     if (repo / "tests" / "__init__.py").exists():
         return Guess("python3 -m unittest discover -q", "tests/ is a Python test package")
-    return Guess("python3 -m unittest discover -q -s tests", "tests/ holds Python test files")
 
+    return Guess("python3 -m unittest discover -q -s tests", "tests/ holds Python test files")
 
 def guess_test_command(repo: Path) -> Guess | None:
     """The project's test command, from the files at its top. A guess the
@@ -191,7 +199,7 @@ def _write_profile(repo: Path, given: str | None, interactive: bool) -> str | No
     guess = None if given else guess_test_command(repo)
     command = given or (guess.command if guess else None)
     if guess:
-        print(f"  Tests:    `{guess.command}` ({guess.because})")
+        print(f"  Tests:    `{printable(guess.command)}` ({printable(guess.because)})")
     if interactive and not given:
         command = _ask_for_the_test_command(command)
     if not command:

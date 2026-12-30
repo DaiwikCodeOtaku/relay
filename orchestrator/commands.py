@@ -1506,7 +1506,7 @@ def cmd_status(task_id: str, config: dict):
     if owner_notes:
         print(f"\n  The owner's notes:")
         for noted in owner_notes:
-            first_line = noted["note"].splitlines()[0]
+            first_line = gate_card.printable(noted["note"].splitlines()[0])
             more = " [...]" if len(noted["note"].splitlines()) > 1 else ""
             print(f"    {noted['timestamp']} ({noted['kind']}, at {noted['phase']}): {first_line}{more}")
 

@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import awake
 import commands
+import onboarding
 import run_state
 import settings
 from tests.report_fixtures import findings_for
@@ -365,3 +366,35 @@ def test_next_refuses_a_plain_name_printable_would_still_change(files_config, ca
     assert_refused_for_the_name(out, commands.gate_card.printable(name), "relay next plain")
     assert ("  The name holds a character a terminal acts on or does not show, a run of spaces, "
             "or is over 160 characters.") in out.splitlines()
+
+def test_onboarding_prints_a_discovered_python_test_filename_cleaned(tmp_path, capsys):
+    repo = tmp_path / "project"
+    repo.mkdir()
+    (repo / f"test_{HOSTILE}.py").touch()
+
+    assert onboarding._write_profile(repo, None, interactive=False) is None
+
+    out = capsys.readouterr().out
+    assert_printed_clean(out)
+    assert f"test_{CLEANED}.py is a Python test file" in out
+
+def test_status_prints_owner_notes_cleaned(files_config, capsys, monkeypatch):
+    start_on_files("notes", files_config)
+
+    monkeypatch.setattr(
+        commands,
+        "read_owner_notes",
+        lambda task_id, config: [{
+            "note": HOSTILE,
+            "timestamp": "2026-12-30T12:00:00Z",
+            "kind": "note",
+            "phase": "designer",
+        }],
+    )
+
+    commands.cmd_status("notes", files_config)
+    out = capsys.readouterr().out
+
+    assert "2026-12-30T12:00:00Z (note, at designer): [2K" in out
+    assert_printed_clean(out)
+    
