@@ -1,6 +1,33 @@
 # Contributing to Relay
 
-Thanks for taking a look. Relay is a small, opinionated tool, so the best first step for anything bigger than a bug fix is an issue that describes the problem. That way we can agree on the shape before you write code.
+Relay has one maintainer and a lot of open questions. You do not need to know the whole codebase, or to have used Relay for long, to be useful here.
+
+These all count as contributions:
+
+- **A failure you can reproduce.** Relay believed something it should not have, or stopped good work. The steps matter more than a fix.
+- **An experiment**, including one that did not work. Say what you ran, on what, and what you saw.
+- **An argument.** If part of the design is wrong, say which part and what it costs.
+- **Research** that bears on one of the [open questions](docs/vision.md).
+- **Code, tests, docs, and design** of what a person reads at a gate.
+
+## A first change
+
+1. Set up as below, then run `source .venv/bin/activate` and `./relay demo` in the checkout. It takes no account and cleans up after itself.
+2. Run one test file, so you know the setup works: `.venv/bin/pytest -q orchestrator/tests/test_summary_counts.py`.
+3. Pick an issue marked [`good first issue`](https://github.com/netdevjamie/relay/labels/good%20first%20issue). Each one names the code to read, what is in scope and how to tell when it is done.
+
+Teaching Relay to read one more test tool's summary is a good place to start: one small class or pattern in `summary_counts.py`, with real output from the tool as its test.
+
+## Proposing and submitting changes
+
+- **A bug fix or a docs fix** can go straight to a pull request.
+- **Anything that changes the routing, the gates, the ledger or what counts as proof** starts as an issue, so the disagreement happens before the code. [`context/DECISIONS.md`](context/DECISIONS.md) says why things are the way they are. A decision in it can be reopened: bring a case it handles badly.
+- **An issue marked `design question`** has no agreed answer. Post the approach, or two of them, before a large patch. A small prototype on a branch is a fine way to argue.
+- **Pull requests** are best kept to one thing. Say what you left out and what you are unsure of.
+
+## Using AI tools
+
+Use whatever helps. You are still the author: understand every line you send, be able to defend it in review, and run what you say you ran. "The tests pass" should mean you saw them pass on that commit. Do not paste a model's answer into a review thread as your own judgment. Leave tool credits out of commit messages.
 
 ## Setting up
 
@@ -14,7 +41,7 @@ python3 -m venv .venv
 
 `-n 4` runs the tests in four processes and comes from `pytest-xdist`; in one process they can take over half an hour. When Relay runs this repo's own tests it uses the command in `.relay/profile.yaml`, with the `python3` on your `PATH`, so that Python needs `pytest`, `pytest-xdist` and `pyyaml` too.
 
-The suite needs Python 3.11 or newer. If `python3 --version` says older, make the venv with a newer one, such as `python3.12 -m venv .venv`.
+The suite and `./relay` need Python 3.11 or newer. If `python3 --version` says older, make the venv with a newer one, such as `python3.12 -m venv .venv`.
 
 To try your change as a user would, install it into a throwaway home folder. `./setup.sh` always writes the role prompts to `~/.claude/agents` and the `relay` link to `~/.local/bin`, whatever `RELAY_HOME` says, so a throwaway `RELAY_HOME` alone still changes your real install. A throwaway `HOME`, with `RELAY_HOME` unset, keeps all three apart. The install goes into `versions/<id>/` under that home's `Projects/.relay`, with a venv of its own, so each try makes a version there:
 

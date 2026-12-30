@@ -1,0 +1,22 @@
+name: Relay made the wrong call
+description: It believed work it should not have, or stopped work that was fine.
+labels: [evidence]
+body:
+  - type: textarea
+    id: call
+    attributes:
+      label: What Relay decided, and what was true
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: The smallest repo, diff or report that shows it. A description is fine if you cannot share the code.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Roles and models
+      description: If a role's judgment was wrong, which role, provider and model, and in how many runs out of how many.

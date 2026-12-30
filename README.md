@@ -86,6 +86,25 @@ relay dashboard                     # or open the optional localhost viewer
 
 > **Note on `--auto`:** automatic dispatch launches agents non-interactively as your user (see [Security & Verification](#guarantees)). Omit `--auto` to print each role prompt and run it manually in any session you control.
 
+## HELP SHAPE RELAY
+
+Agents can write a lot of code. Knowing whether to believe them is the part nobody has finished. Relay has working answers to some of it and open questions about the rest.
+
+A few that are open now:
+
+- **What counts as proof?** Relay checks the commit, the count and whether a new test fails without the change. A branch can still swap a real test for an empty one, and Relay's own check passes.
+- **When is a review still good?** One extra commit makes Relay ask for the review again, even if that commit only added a test.
+- **How do you know a reviewer is any good?** There are twelve recorded cases. Real failures would make better ones.
+- **How long should an instruction last?** A note the owner leaves on a task reaches every later role until the task ends. A later note can overrule it, but nothing can withdraw it.
+
+The routing table is one file, the ledger is SQLite, there is one dependency, and [what is wrong with it](docs/known-limits.md) is written down. A failure you can reproduce, an experiment that did not work, or a good argument against a design is as useful here as a patch.
+
+1. Run `relay demo` and watch a false claim get caught.
+2. Read [`routing.py`](orchestrator/routing.py), then [how it is built](docs/architecture.md).
+3. Take an [open issue](https://github.com/netdevjamie/relay/issues), or tell us which part of the approach is wrong.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has a first change you can finish in one sitting. [docs/vision.md](docs/vision.md) has the longer questions.
+
 ## INTERFACES
 
 Relay is CLI-first. Every UI layer is strictly optional and shells out to the same `relay` commands so ledger records are identical.
@@ -97,31 +116,9 @@ Relay is CLI-first. Every UI layer is strictly optional and shells out to the sa
 | **Inbox Dashboard** | `relay dashboard` (`View: Inbox`) | Clean localhost queue of what needs a decision across all repos |
 | **3-Pane Workbench** | `relay dashboard` (`View: Workbench`) | Reviewing multi-file diffs with `+` inline line comments, risk badges, live log tail, hung-process alerts, and `#/worktrees` |
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workbench-dark.png">
-  <img alt="Relay 3-pane Workbench: task rail, diff with risk tags and line-comment controls, and sticky decision panel" src="docs/images/workbench-light.png">
-</picture>
-
-<details>
-<summary>More screenshots: classic Inbox view and Worktrees overview</summary>
-
-<br>
-
-**Classic Inbox (`View: Inbox`)**
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
-  <img alt="Relay Inbox view: tasks grouped by state across projects" src="docs/images/overview-light.png">
-</picture>
-
-**Worktrees & fleet view (`#/worktrees`)**
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/worktrees-dark.png">
-  <img alt="Relay Worktrees view: every git worktree across registered repos, dirty status, linked task, and safe cleanup command" src="docs/images/worktrees-light.png">
-</picture>
-
-</details>
+<p align="center">
+  <img alt="Relay 3-pane Workbench: task rail, diff with risk tags and line-comment controls, and sticky decision panel" src="docs/images/workbench-dark.png" width="900">
+</p>
 
 ## MULTI-MODEL FLEET
 
@@ -156,11 +153,13 @@ roles:
 flowchart LR
     you([Owner]) --> cli[relay CLI / hub]
     you -. optional localhost UI .-> ui["Dashboard (Inbox or Workbench)"]
-    ui -->|read-only API + live tail| api[Read API & Worktrees]
-    ui -->|dispatches| cli
+    ui -->|reads| api[Read API, live output, worktrees]
+    ui -->|runs relay commands| cli
     cli --> route[Deterministic Routing Table]
     cli --> ledger[(SHA-256 SQLite Ledger)]
-    cli --> verify[Commit-Pinned Tests + Seen-to-Fail]
+    cli --> verify[Commit-Pinned Tests, Checks, Seen-to-Fail]
+    verify --> door[Proof Before a Close or Ops]
+    door --> ledger
     cli --> adapters["Role Adapters: claude | codex | agy | grok | custom"]
     adapters --> report[/Markdown Verdict Report/]
     report --> cli
@@ -173,43 +172,45 @@ Each role writes a numbered Markdown report starting with a structured verdict h
 
 ```mermaid
 flowchart TD
-    brief([Your brief]) -->|size: fix| B[Builder]
-    brief -->|size: feature or project| D[Designer]
+    brief([Your brief]) -->|size: feature or project| D[Designer]
     D --> G1{{Owner approves brief}}
     G1 -->|project, or structure changes| A[Architect]
-    G1 -->|feature| B
     A --> G2{{Owner approves plan}}
-    G2 --> B
-    B --> T[[Relay runs tests + checks]]
+    G2 --> B[Builder]
+    G1 -->|feature| B
+    brief -->|size: fix| B
+    B --> T[[Relay runs tests, then checks]]
     T -->|fail| B
     T -->|pass| R[Reviewer]
-    R -->|changes requested| B
-    R -->|approved, risky| Te[Tester]
-    R -->|approved, not risky| X{Deploys?}
+    R -->|high finding| B
+    R -->|passes, risky| Te[Tester]
+    R -->|passes, not risky| P
     Te -->|fail| B
-    Te -->|pass| T2[[Relay runs tests]]
+    Te -->|passes| T2[[Relay runs tests, then checks]]
     T2 -->|fail| B
-    T2 -->|pass| S[Security]
-    S -->|critical findings| B
-    S -->|secure| X
-    X -->|yes| O[Ops]
-    X -->|no| D2[[Relay checks the final commit]]
-    D2 -->|tests or a review missing| R
-    D2 -->|proven| done([Done on branch])
-    O --> G3{{Owner runs deploy}}
+    T2 -->|pass| P
+    S -->|high finding| B
+    P[[Relay checks the proof on the final commit]] -->|Security has not seen it| S[Security]
+    S -->|secure| P
+    P -->|tests fail there| B
+    P -->|another review has not seen it| again[That role reviews it] --> P
+    P -->|proven| X{Deploys?}
+    X -->|no| done([Done on branch])
+    X -->|yes| O[Ops prepares]
+    O --> G3{{Owner deploys and closes}}
     G3 --> done
 
-    R -. high after 1 fix round .-> Ar{Arbiter}
-    Te -. fail after 1 fix round .-> Ar
-    S -. findings, or critical after 1 fix round .-> Ar
+    R -. high, after a fix round on this plan .-> Ar{Arbiter}
+    Te -. fail, after a fix round on this plan .-> Ar
+    S -. findings, or high after a fix round .-> Ar
     Ar -->|move on| next2([next step])
     Ar -->|targeted round| B
-    Ar -->|re-plan| A
-    Ar -->|re-plan| D
-    Ar -->|escalate| G4{{Owner decides}}
+    Ar -->|re-plan, on a loop| A
+    Ar -->|re-plan, on a loop| D
+    Ar -->|escalate, or a move on that needs you| G4{{Owner decides}}
 ```
 
-Hexagons are owner gates. On `risky: yes` tasks under `--auto`, **Security** runs in parallel beside **Reviewer** on the same commit (even on a different model provider).
+This is the main path with the settings a new install gets. Hexagons are owner gates. On `risky: yes` tasks under `--auto`, **Security** runs in parallel beside **Reviewer** on the same commit (even on a different model provider).
 
 - **Dynamic risk sizing.** After each Builder round, Relay flags risk categories matched against trusted `risk_paths` from the base branch. Reviewer or Arbiter can raise sizing mid-run; only the owner can lower it (`relay resize`).
 - **Commit-pinned verification.** Relay refuses dirty worktrees, runs your test command at `HEAD`, checks test counts via JUnit XML when configured, halts if a branch altered the test command or test harness, and runs new/changed tests against `base` (*seen to fail*) in a throwaway clone.
@@ -299,11 +300,12 @@ relay promote checkin --size feature --risky no
 | [`docs/profile.md`](docs/profile.md) | Test commands, checks, `risk_paths`, and `.relay/practices/` |
 | [`docs/security.md`](docs/security.md) | Threat model, permissions, and approval provenance |
 | [`docs/architecture.md`](docs/architecture.md) | Module boundaries, ledger design, and step lifecycle |
-| [`docs/json-api.md`](docs/json-api.md) | Read API contract (`schema_version` 5) |
+| [`docs/json-api.md`](docs/json-api.md) | Read API contract (`schema_version` 6) |
 | [`docs/integrations.md`](docs/integrations.md) | Custom agents, git hosts, and CI |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Error recovery and clean uninstall |
 | [`docs/known-limits.md`](docs/known-limits.md) | Honest list of current limits |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | Versioned installs, upgrades, and `relay rollback` |
+| [`docs/vision.md`](docs/vision.md) | What Relay does today, what will not change, and the open questions |
 | [`CHANGELOG.md`](CHANGELOG.md), [`CONTRIBUTING.md`](CONTRIBUTING.md) | Release history and contributor guide |
 
 ## LICENSE

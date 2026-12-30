@@ -1,0 +1,22 @@
+name: Bug
+description: A command failed, or did something it should not have.
+labels: [bug]
+body:
+  - type: textarea
+    id: ran
+    attributes:
+      label: What you ran, and what happened
+      description: The relay commands in order, and the output as text. Take out anything private first.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Your setup
+      description: The output of `relay doctor`, your OS and your Python version.

@@ -6,11 +6,13 @@ Relay is one Python package with one dependency (PyYAML), a SQLite file, and a f
 flowchart LR
     you([You]) --> cli[relay CLI / hub]
     you -. optional UI .-> page["Dashboard (Inbox or 3-pane Workbench)"]
-    page -->|reads| api[Read API + Live Tail + Worktrees]
-    page -->|runs| cli
+    page -->|reads| api[Read API, live output, worktrees]
+    page -->|runs relay commands| cli
     cli --> route[Routing table]
     cli --> ledger[(SQLite Ledger)]
     cli --> tests[Your tests and checks]
+    tests --> door[The door: proof before a close or Ops]
+    door --> ledger
     cli --> adapters["Role adapters (Claude, Codex, agy, Grok, custom)"]
     adapters --> report[/Report/]
     report --> cli
@@ -48,4 +50,4 @@ A send-back is counted. After one automatic fix round on a plan the Arbiter rule
 
 ## Where to change what
 
-[CONTRIBUTING.md](../CONTRIBUTING.md) lists every module, and which may import which.
+[CONTRIBUTING.md](../CONTRIBUTING.md) lists every module, and which may import which. [vision.md](vision.md) has the questions this design leaves open.

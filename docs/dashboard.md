@@ -7,8 +7,6 @@ relay demo --dashboard        # made-up ones, to look around in
 
 It opens in your browser and shows every project and task Relay knows. It needs no account, no build step and no network: the server is part of Relay, listens on `127.0.0.1` only, and stops with Ctrl+C. Roles that are running go on without it.
 
-![One task waiting for a decision: the question, the finding behind it, and what each answer does](images/decision-light.png)
-
 ## What the pages are for
 
 | Page | What it answers |

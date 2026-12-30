@@ -24,7 +24,7 @@ Please give a reasonable time to fix a problem before you disclose it publicly.
 
 ## Supported versions
 
-Only the latest release gets security fixes. Relay is at 0.3.x.
+Only the latest release gets security fixes. Relay is at 0.5.x.
 
 ## In scope
 

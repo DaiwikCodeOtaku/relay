@@ -1,0 +1,15 @@
+name: Idea, experiment or objection
+description: Something Relay should do, something you tried, or a part of the design you think is wrong.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What goes wrong today, and for whom. If you ran an experiment, what you ran and what you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would do about it
+      description: Leave this empty if you do not know. What it would cost, or break, is useful too.

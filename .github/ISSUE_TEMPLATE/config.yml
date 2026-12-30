@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/netdevjamie/relay/security/advisories/new
+    about: Report it privately, not as an issue.
+  - name: Known limits
+    url: https://github.com/netdevjamie/relay/blob/main/docs/known-limits.md
+    about: What is already known to be wrong. A better case for one of these is welcome as an issue.

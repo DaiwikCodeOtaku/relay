@@ -1,9 +1,11 @@
-## What this changes
+## What this changes, and why
 
-## Why
+## How you know it works
 
-## How it was tested
+What you ran, on which commit, and what you saw.
 
-- [ ] `pytest -q orchestrator/tests tools/tests` passes
-- [ ] A new test fails without this change
-- [ ] Docs updated where behavior changed (README, docs/, context/)
+## What you left out or are unsure of
+
+- [ ] The tests pass, and a fix has a test that fails without it
+- [ ] The docs match, and anything knowingly left wrong is in `docs/known-limits.md`
+- [ ] I understand every line here, whatever tools helped write it

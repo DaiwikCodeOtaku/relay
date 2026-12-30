@@ -5,8 +5,8 @@ page; details live in the docs it points to.
 
 ## What Relay is
 
-Relay runs a piece of software work through a short chain of Claude Code
-roles (Designer, Architect, Builder, Reviewer, Tester, Security, Ops,
+Relay runs a piece of software work through a short chain of agent roles
+(Claude Code by default, other providers by config: Designer, Architect, Builder, Reviewer, Tester, Security, Ops,
 and an Arbiter for warnings and long loops),
 records every step in a SQLite ledger, and stops for the owner at gates that
 code enforces, not prompts. The roles do the work, Relay's code keeps the
@@ -39,18 +39,20 @@ rules, and the owner decides what matters.
   read, gets the full chain. `relay start` records the sizing, so editing
   the brief mid-run changes nothing.
 - **Relay runs the tests.** After the Builder and after the Tester, `relay
-  next` runs the profile's test command on the task's commit and records the
-  outcome. A failed run goes back to the Builder. A passing run stops for
+  next` runs the profile's test command on the task's commit, then the
+  project's checks, and records the outcome. A failed run goes back to the Builder. A passing run stops for
   the owner when the branch changed the test harness or fewer tests ran.
 - **The base is a commit.** `relay start` confirms the task's base and
   records its commit; it is confirmed again before every role starts.
 - **The Arbiter decides long loops and warnings.** A Reviewer, Tester or
   Security report with a high finding sends the task back to the Builder.
-  Once 2 review loops have run on the current plan, or at any pass with
-  warnings, the Arbiter rules move on, a targeted round, a re-plan or
+  Once enough review loops have run on the current plan
+  (`review_loops_before_arbiter`: 1 in the config an install gets, 2 when
+  unset), or at a pass with warnings that `arbiter_on_warnings` covers
+  (Security's only in that config, every role's when unset), the Arbiter rules move on, a targeted round, a re-plan or
   escalate to the owner; code stops for the owner before a move on could
   close the task, reach Ops, or pass an open Security high or a failing
-  test run. Separately, `max_retries` (default 3) automatic loops back into
+  test run. Separately, `max_retries` (2 in that config, 3 when unset) automatic loops back into
   the same phase stop the task.
 - **Gates.** By default the owner approves the brief, the plan, whatever
   the Arbiter escalates, and anything that deploys. `relay waiting`, `relay
@@ -90,4 +92,5 @@ rules, and the owner decides what matters.
 - `docs/json-api.md`: the read API (`relay status --json`, `relay list --json`).
 - `docs/profile.md`: the project profile.
 - `docs/known-limits.md`: what is known to be wrong or unchecked.
+- `docs/vision.md`: the open questions, and what will not change.
 - `DEPLOYMENT.md`: install, upgrade and rollback.
